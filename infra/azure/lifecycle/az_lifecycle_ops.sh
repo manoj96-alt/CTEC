@@ -7,8 +7,11 @@
 #
 # Invariants (static-checked by validation/lifecycle_static_checks.py):
 #   * Every Azure mutation runs inside `mutate_with_ownership` (V1-S2):
-#     write-ahead intent -> mutation -> outcome; an ambiguous result marks
-#     the ownership OUTCOME_UNKNOWN and nothing is released (CDD-095 s.12).
+#     write-ahead intent -> mutation -> OBSERVED terminal success -> outcome.
+#     ANY failure -- a non-zero CLI exit, timeout, polling or network error,
+#     cancellation -- is OUTCOME_UNKNOWN: never evidence of non-mutation (F1).
+#   * Taking over a held ownership requires proof that the previous owner's
+#     GitHub run completed and settled; expiry alone never suffices (F4/F5).
 #   * Every failed or unparseable query is a refusal, never "safe".
 #   * Public workflow logs only ever receive PUBLIC-SAFE values: az output
 #     is captured, never echoed raw (CDD-095 s.17).
@@ -20,6 +23,12 @@ set -euo pipefail
 LIFECYCLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 lc_cli() { python3 "$LIFECYCLE_DIR/lifecycle_cli.py" "$@"; }
+
+# Clock and sleep go through these two functions so the V2 suite can drive
+# time deterministically (by redefining them after sourcing this file).
+lifecycle_utc_now() { date -u +%Y-%m-%dT%H:%M:%S+00:00; }
+lifecycle_sleep() { sleep "$1"; }
+NOETVA_POLL_SECONDS="${NOETVA_POLL_SECONDS:-15}"
 
 lc_json() {  # lc_json <json> <python expression over d>; prints result or fails
   python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); r=eval(sys.argv[2]); print("" if r is None else (json.dumps(r) if isinstance(r,(dict,list)) else r))' "$1" "$2"
@@ -125,11 +134,27 @@ _ownership_step() {  # _ownership_step <env> <action> [cli args...]; persists th
   echo "$result"
 }
 
+# Evidence that the CURRENT owner's run has completed (runner gone, its CLI
+# processes dead), from the GitHub API. Any failure yields `{}` -> refusal.
+_takeover_evidence_json() {  # <ownership-row-json>
+  local run_id run
+  run_id=$(lc_json "$1" "d.get('ownerRunId') or ''" 2>/dev/null || echo "")
+  case "$run_id" in ''|local) echo '{}'; return 0 ;; esac
+  run=$(gh run view "$run_id" --json status,updatedAt 2>/dev/null) || { echo '{}'; return 0; }
+  python3 -I -c 'import json,sys
+r=json.loads(sys.argv[1])
+print(json.dumps({"priorRunCompleted": r.get("status") == "completed", "priorRunCompletedAt": (r.get("updatedAt") or "").replace("Z", "+00:00") or None}))' "$run"
+}
+
 ownership_acquire() {  # ownership_acquire <env> <kind>
-  local env="$1" kind="$2" op result
+  local env="$1" kind="$2" op result prior evidence='{}'
   op=$(lifecycle_new_id)
+  prior=$(lifecycle_row_read "$env" ownership) || return 1
+  if [ "$(lc_cli ownership status --ownership-row-json "$prior" | jq -r .held)" = "true" ]; then
+    evidence=$(_takeover_evidence_json "$prior")
+  fi
   result=$(_ownership_step "$env" acquire --operation-id "$op" --kind "$kind" --actor "${NOETVA_LIFECYCLE_ACTOR:-unknown}" \
-    --run-id "${GITHUB_RUN_ID:-local}" --run-attempt "${GITHUB_RUN_ATTEMPT:-1}") || return 1
+    --run-id "${GITHUB_RUN_ID:-local}" --run-attempt "${GITHUB_RUN_ATTEMPT:-1}" --takeover-evidence-json "$evidence") || return 1
   lifecycle_export NOETVA_OPERATION_ID "$op"
   lifecycle_export NOETVA_OPERATION_KIND "$kind"
   lifecycle_export NOETVA_FENCING_TOKEN "$(lc_json "$result" "d['fencingToken']")"
@@ -168,29 +193,38 @@ ownership_mark_unknown() {
 }
 
 # mutate_with_ownership <env> <mutation-kind> <target> <function> [args...]
-# The mutation function's exit code contract:
-#   0 = reached the expected TERMINAL state
-#   1 = request rejected synchronously; provably no change was made
-#   2 = accepted/ambiguous: terminal state not established
+# Optional caller-set MUT_EXPECTED / MUT_PRIOR describe an update's intended
+# and prior configuration (required for app_update / job_update, F3).
+# The mutation function's exit code contract (F1):
+#   0      = the expected TERMINAL state was OBSERVED
+#   other  = OUTCOME_UNKNOWN. A failed CLI call, timeout, polling or network
+#            failure is never treated as proof that nothing changed.
 mutate_with_ownership() {
   local env="$1" kind="$2" target="$3" fn="$4"; shift 4
   local mid rc
   ownership_renew "$env" || { echo "::error::ownership invalid; refusing $kind on $target" >&2; return 1; }
   mid=$(lifecycle_new_id)
   _ownership_step "$env" intent --operation-id "$NOETVA_OPERATION_ID" --fencing-token "$NOETVA_FENCING_TOKEN" \
-    --mutation-id "$mid" --mutation-kind "$kind" --target "$target" >/dev/null \
+    --mutation-id "$mid" --mutation-kind "$kind" --target "$target" \
+    --expected "${MUT_EXPECTED:-}" --prior "${MUT_PRIOR:-}" >/dev/null \
     || { echo "::error::could not persist mutation intent; $kind NOT issued" >&2; return 1; }
   rc=0
-  "$fn" "$@" || rc=$?
-  if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then
-    if _ownership_step "$env" outcome --operation-id "$NOETVA_OPERATION_ID" --fencing-token "$NOETVA_FENCING_TOKEN" \
-        --mutation-id "$mid" >/dev/null; then
-      return "$rc"
-    fi
+  MUT_ENV="$env" MUT_ID="$mid" "$fn" "$@" || rc=$?
+  if [ "$rc" -eq 0 ] && _ownership_step "$env" outcome --operation-id "$NOETVA_OPERATION_ID" \
+      --fencing-token "$NOETVA_FENCING_TOKEN" --mutation-id "$mid" >/dev/null; then
+    return 0
   fi
-  echo "::error::$kind outcome on $target is UNKNOWN; environment blocked until RECONCILE_MUTATION" >&2
+  echo "::error::$kind outcome on $target is UNKNOWN; environment blocked until Reconcile (action=reconcile-mutation)" >&2
   ownership_mark_unknown "$env"
   return 2
+}
+
+# Inside a mutation function: attach the execution name / correlation ID to
+# the pending intent (F3/F7). A no-op outside mutate_with_ownership.
+mutation_record_detail() {  # [--execution NAME] [--correlation ID]
+  [ -n "${MUT_ID:-}" ] || return 0
+  _ownership_step "$MUT_ENV" detail --operation-id "$NOETVA_OPERATION_ID" --fencing-token "$NOETVA_FENCING_TOKEN" \
+    --mutation-id "$MUT_ID" "$@" >/dev/null
 }
 
 # ---- lifecycle state row ---------------------------------------------------------
@@ -269,20 +303,20 @@ _wait_for_state() {  # _wait_for_state <getter> <expected> <timeout-s> <args...>
   while [ "$waited" -lt "$timeout" ]; do
     state=$("$getter" "$@" 2>/dev/null || echo "QUERY_ERROR")
     [ "$state" = "$expected" ] && return 0
-    sleep 15; waited=$((waited + 15))
+    lifecycle_sleep "$NOETVA_POLL_SECONDS"; waited=$((waited + NOETVA_POLL_SECONDS))
   done
   return 2
 }
 
 postgres_start_wait() {
   local rg="$1" server="$2"
-  az postgres flexible-server start --resource-group "$rg" --name "$server" --no-wait --output none || return 1
+  az postgres flexible-server start --resource-group "$rg" --name "$server" --no-wait --output none || return 2
   _wait_for_state postgres_state Ready 1200 "$rg" "$server"
 }
 
 postgres_stop_wait() {
   local rg="$1" server="$2"
-  az postgres flexible-server stop --resource-group "$rg" --name "$server" --no-wait --output none || return 1
+  az postgres flexible-server stop --resource-group "$rg" --name "$server" --no-wait --output none || return 2
   _wait_for_state postgres_state Stopped 1200 "$rg" "$server"
 }
 
@@ -294,14 +328,54 @@ containerapp_running_status() {
 
 containerapp_start_wait() {
   local rg="$1" app="$2"
-  az containerapp start --resource-group "$rg" --name "$app" --output none || return 1
+  az containerapp start --resource-group "$rg" --name "$app" --output none || return 2
   _wait_for_state containerapp_running_status Running 600 "$rg" "$app"
 }
 
 containerapp_stop_wait() {
   local rg="$1" app="$2"
-  az containerapp stop --resource-group "$rg" --name "$app" --output none || return 1
+  az containerapp stop --resource-group "$rg" --name "$app" --output none || return 2
   _wait_for_state containerapp_running_status Stopped 600 "$rg" "$app"
+}
+
+containerapp_image() { az containerapp show --resource-group "$1" --name "$2" --query "properties.template.containers[0].image" --output tsv; }
+containerapp_job_image() { az containerapp job show --resource-group "$1" --name "$2" --query "properties.template.containers[0].image" --output tsv; }
+
+# Update an app / job image; success only when the read-back image equals the
+# requested one AND provisioning has terminally Succeeded (F3).
+containerapp_update_wait() {  # <rg> <app> <image>
+  local rg="$1" app="$2" image="$3" got
+  az containerapp update --resource-group "$rg" --name "$app" --image "$image" --output none || return 2
+  got=$(az containerapp show --resource-group "$rg" --name "$app" \
+    --query "[properties.template.containers[0].image, properties.provisioningState] | join(' ', @)" --output tsv 2>/dev/null) || return 2
+  [ "$got" = "$image Succeeded" ] || return 2
+}
+
+containerapp_job_update_wait() {  # <rg> <job> <image>
+  local rg="$1" job="$2" image="$3" got
+  az containerapp job update --resource-group "$rg" --name "$job" --image "$image" --output none || return 2
+  got=$(az containerapp job show --resource-group "$rg" --name "$job" \
+    --query "[properties.template.containers[0].image, properties.provisioningState] | join(' ', @)" --output tsv 2>/dev/null) || return 2
+  [ "$got" = "$image Succeeded" ] || return 2
+}
+
+# Start a (non-verify) job with NO override; record its execution name on the
+# pending intent; success = that execution reached a terminal status. The
+# execution name is also written to $NOETVA_LAST_EXECUTION_FILE for the caller.
+containerapp_job_start_wait() {  # <rg> <job> <timeout-seconds>
+  local rg="$1" job="$2" timeout="$3" started name status waited=0
+  started=$(az containerapp job start --resource-group "$rg" --name "$job" --output json) || return 2
+  name=$(lc_json "$started" "d.get('name')" 2>/dev/null || echo "")
+  [ -n "$name" ] || return 2
+  echo "$name" > "${NOETVA_LAST_EXECUTION_FILE:-/dev/null}"
+  mutation_record_detail --execution "$name" || return 2
+  while [ "$waited" -lt "$timeout" ]; do
+    status=$(az containerapp job execution show --resource-group "$rg" --name "$job" --job-execution-name "$name" \
+      --query properties.status --output tsv 2>/dev/null || echo "QUERY_ERROR")
+    case "$status" in Succeeded|Failed|Stopped|Degraded) return 0 ;; esac
+    lifecycle_sleep "$NOETVA_POLL_SECONDS"; waited=$((waited + NOETVA_POLL_SECONDS))
+  done
+  return 2
 }
 
 # ---- facts for decisions: emit JSON, or the literal ERROR (never "safe") -------
@@ -324,53 +398,220 @@ verify_job_name() { echo "noetva-$1-eus2-db-verify"; }
 
 _verify_job_json() { az containerapp job show --resource-group "$1" --name "$2" --output json; }
 
-# Starts the pinned verification job WITHOUT any override and waits for a
-# terminal execution. Prints the execution name. Exit contract as above.
-_verify_job_start_wait() {
-  local rg="$1" job="$2" started name status waited=0
-  started=$(az containerapp job start --resource-group "$rg" --name "$job" --output json) || return 1
-  name=$(lc_json "$started" "d.get('name')")
+# Starts the pinned verification job WITHOUT any override, through ARM with a
+# client-supplied correlation ID (recorded on the intent BEFORE the request),
+# and waits for a terminal execution (F7). Writes the execution name and the
+# correlation ID for verify_job_run.
+_verify_job_start_wait() {  # <rg> <job> <job-resource-id>
+  local rg="$1" job="$2" job_id="$3" corr started name status waited=0
+  corr=$(lifecycle_new_id)
+  mutation_record_detail --correlation "$corr" || return 2
+  echo "$corr" > "$NOETVA_VERIFY_CORRELATION_FILE"
+  started=$(az rest --method post --url "https://management.azure.com${job_id}/start?api-version=2024-03-01" \
+    --headers "x-ms-correlation-request-id=$corr" --output json) || return 2
+  name=$(lc_json "$started" "d.get('name')" 2>/dev/null || echo "")
   [ -n "$name" ] || return 2
   echo "$name" > "$NOETVA_VERIFY_EXECUTION_FILE"
+  mutation_record_detail --execution "$name" || return 2
   while [ "$waited" -lt 1200 ]; do
     status=$(az containerapp job execution show --resource-group "$rg" --name "$job" --job-execution-name "$name" \
       --query properties.status --output tsv 2>/dev/null || echo "QUERY_ERROR")
     case "$status" in Succeeded|Failed|Stopped|Degraded) return 0 ;; esac
-    sleep 15; waited=$((waited + 15))
+    lifecycle_sleep "$NOETVA_POLL_SECONDS"; waited=$((waited + NOETVA_POLL_SECONDS))
   done
   return 2
 }
 
 # verify_job_run <env> <rg> -> prints the ACCEPTED evidence JSON on stdout.
-# Requires: NOETVA_VERIFY_CONTRACT_SHA256, NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID,
+# Requires NOETVA_VERIFY_CONTRACT_SHA256, NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID and
 # an active ownership (the start is a mutation under that ownership).
 verify_job_run() {
-  local env="$1" rg="$2" job job_json execution_json evidence_file caller name tries=0
+  local env="$1" rg="$2" job job_json job_id execution_json evidence_file name corr since activity tries=0
   job=$(verify_job_name "$env")
   job_json=$(_verify_job_json "$rg" "$job") || { echo "::error::cannot read the verify job definition" >&2; return 1; }
   lc_cli verify-contract --job-json "$job_json" --expected-contract-sha256 "$NOETVA_VERIFY_CONTRACT_SHA256" >/dev/null \
     || { echo "::error::verify job definition deviates from the pinned contract; not starting it" >&2; return 1; }
-  NOETVA_VERIFY_EXECUTION_FILE=$(mktemp); export NOETVA_VERIFY_EXECUTION_FILE
-  mutate_with_ownership "$env" verify_job_start "$job" _verify_job_start_wait "$rg" "$job" || return 1
-  name=$(cat "$NOETVA_VERIFY_EXECUTION_FILE")
+  job_id=$(lc_json "$job_json" "d['id']")
+  NOETVA_VERIFY_EXECUTION_FILE=$(mktemp); NOETVA_VERIFY_CORRELATION_FILE=$(mktemp)
+  export NOETVA_VERIFY_EXECUTION_FILE NOETVA_VERIFY_CORRELATION_FILE
+  since=$(lifecycle_utc_now)
+  mutate_with_ownership "$env" verify_job_start "$job" _verify_job_start_wait "$rg" "$job" "$job_id" || return 1
+  name=$(cat "$NOETVA_VERIFY_EXECUTION_FILE"); corr=$(cat "$NOETVA_VERIFY_CORRELATION_FILE")
   execution_json=$(az containerapp job execution show --resource-group "$rg" --name "$job" --job-execution-name "$name" --output json) || return 1
   job_json=$(_verify_job_json "$rg" "$job") || return 1
   evidence_file=$(mktemp)
   az storage blob download --account-name "$NOETVA_LIFECYCLE_STORAGE_ACCOUNT" --container-name "verify-evidence-$env" \
     --name "$name.json" --file "$evidence_file" --auth-mode login --output none || { echo "::error::verify evidence not found" >&2; return 1; }
-  # Activity-log ingestion lags; the start caller must be proven, never assumed.
-  caller=""
-  while [ -z "$caller" ] && [ "$tries" -lt 20 ]; do
-    caller=$(az monitor activity-log list --resource-id "$(lc_json "$job_json" "d['id']")" --offset 2h \
-      --query "[?operationName.value=='Microsoft.App/jobs/start/action' && status.value=='Succeeded'] | [0].caller" \
-      --output tsv 2>/dev/null || true)
-    [ -n "$caller" ] || { sleep 30; tries=$((tries + 1)); }
+  # Activity-log ingestion lags: retry acceptance for up to ~10 minutes; any
+  # residual missing, extra or conflicting correlation is a rejection (F7).
+  while :; do
+    activity=$(az monitor activity-log list --resource-id "$job_id" --start-time "$since" --output json 2>/dev/null || echo "[]")
+    if lc_cli verify-accept --job-json "$job_json" --execution-json "$execution_json" --evidence-json "$(cat "$evidence_file")" \
+        --expected-contract-sha256 "$NOETVA_VERIFY_CONTRACT_SHA256" --activity-json "$activity" --correlation-id "$corr" \
+        --started-execution-name "$name" --executor-principal-id "$NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID" >/dev/null; then
+      cat "$evidence_file"; return 0
+    fi
+    tries=$((tries + 1))
+    [ "$tries" -ge 20 ] && { echo "::error::verify evidence rejected (E4/F7): execution-specific start evidence not established" >&2; return 1; }
+    lifecycle_sleep 30
   done
-  lc_cli verify-accept --job-json "$job_json" --execution-json "$execution_json" --evidence-json "$(cat "$evidence_file")" \
-    --expected-contract-sha256 "$NOETVA_VERIFY_CONTRACT_SHA256" --start-caller "$caller" \
-    --executor-principal-id "$NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID" >/dev/null \
-    || { echo "::error::verify evidence rejected (E4)" >&2; return 1; }
-  cat "$evidence_file"
+}
+
+# ---- reconciliation (F2/F3): kind-specific observations, never re-issued ------
+
+_reconcile_observe() {  # <rg> <kind> <target>; prints a JSON observation or null
+  local rg="$1" kind="$2" target="$3" v
+  case "$kind" in
+    pg_start|pg_stop) v=$(postgres_state "$rg" "$target" 2>/dev/null) && jq -cn --arg v "$v" '{state:$v}' || echo null ;;
+    app_start|app_stop) v=$(containerapp_running_status "$rg" "$target" 2>/dev/null) && jq -cn --arg v "$v" '{runningStatus:$v}' || echo null ;;
+    app_update) az containerapp show -g "$rg" -n "$target" --query "{image: properties.template.containers[0].image, provisioningState: properties.provisioningState}" -o json 2>/dev/null | jq -c . || echo null ;;
+    job_update) az containerapp job show -g "$rg" -n "$target" --query "{image: properties.template.containers[0].image, provisioningState: properties.provisioningState}" -o json 2>/dev/null | jq -c . || echo null ;;
+    verify_job_start|migration_job_start|golden_restore_start)
+      az containerapp job execution list -g "$rg" -n "$target" --query "[].{name:name, status:properties.status, startTime:properties.startTime}" -o json 2>/dev/null \
+        | jq -c '{executions: .}' || echo null ;;
+    *) echo null ;;
+  esac
+}
+
+_reconcile_resource_id() {  # <rg> <kind> <target>
+  case "$2" in
+    pg_*) az postgres flexible-server show -g "$1" -n "$3" --query id -o tsv ;;
+    app_*) az containerapp show -g "$1" -n "$3" --query id -o tsv ;;
+    *) az containerapp job show -g "$1" -n "$3" --query id -o tsv ;;
+  esac
+}
+
+# Establishes the outcome of the pending intent from evidence (a)-(d) and, on
+# APPLIED/NOT_APPLIED only, clears it and records the interrupted operation as
+# failed so a governed retry can follow. AMBIGUOUS keeps everything blocked.
+lifecycle_reconcile_pending() {  # <env> <rg>
+  local env="$1" rg="$2" own kind target issued run_ev first second t1 t2 rid ops counts evidence result
+  own=$(lifecycle_row_read "$env" ownership) || return 1
+  kind=$(lc_json "$own" "d.get('pendingMutationKind') or ''"); target=$(lc_json "$own" "d.get('pendingMutationTarget') or ''")
+  issued=$(lc_json "$own" "d.get('pendingMutationIssuedAt') or ''")
+  [ -n "$kind" ] && [ -n "$target" ] || { echo "::error::no pending mutation to reconcile" >&2; return 1; }
+  run_ev=$(_takeover_evidence_json "$own")
+  first=$(_reconcile_observe "$rg" "$kind" "$target"); t1=$(lifecycle_utc_now)
+  lifecycle_sleep "${NOETVA_RECONCILE_GAP_SECONDS:-330}"
+  second=$(_reconcile_observe "$rg" "$kind" "$target"); t2=$(lifecycle_utc_now)
+  rid=$(_reconcile_resource_id "$rg" "$kind" "$target" 2>/dev/null || echo "")
+  ops=$([ -n "$rid" ] && az monitor activity-log list --resource-id "$rid" --start-time "$issued" --output json 2>/dev/null || echo "")
+  counts=$(python3 -I -c 'import json,sys
+raw=sys.argv[1]
+if not raw:
+    print(json.dumps({"nt": None, "starts": None})); raise SystemExit
+ev=json.loads(raw); by={}
+for e in ev:
+    by.setdefault(e.get("correlationId"), set()).add((e.get("status") or {}).get("value", ""))
+starts=sum(1 for e in ev if ((e.get("operationName") or {}).get("value") or "").lower()=="microsoft.app/jobs/start/action" and (e.get("status") or {}).get("value")=="Succeeded")
+print(json.dumps({"nt": sum(1 for s in by.values() if not s & {"Succeeded","Failed","Canceled"}), "starts": starts}))' "$ops")
+  evidence=$(jq -cn --argjson run "$run_ev" --argjson f "$first" --argjson s "$second" --arg t1 "$t1" --arg t2 "$t2" --argjson c "$counts" \
+    '{priorRunCompleted: $run.priorRunCompleted, priorRunCompletedAt: $run.priorRunCompletedAt, firstAt: $t1, first: $f, secondAt: $t2, second: $s, activityNonTerminalOps: $c.nt, activityStartEvents: $c.starts}')
+  if ! result=$(lc_cli ownership reconcile --ownership-row-json "$own" --evidence-json "$evidence"); then
+    echo "::error::outcome of $kind on $target remains UNKNOWN: $(lc_json "$result" "d.get('error')")" >&2
+    return 1
+  fi
+  lifecycle_row_write "$env" ownership "$(echo "$result" | jq -c .entity)" "$(lc_json "$own" "d['etag']")" || return 1
+  echo "::notice::$kind on $target reconciled: $(lc_json "$result" "d['verdict']") ($(lc_json "$result" "d['detail']")). Nothing was re-issued."
+  ownership_acquire "$env" RECONCILE_MUTATION || return 1
+  lifecycle_fail_current_operation "$env" "interrupted operation reconciled: $kind $(lc_json "$result" "d['verdict']")" || return 1
+  ownership_release "$env"
+}
+
+# ---- Stop sequence (callable steps; used by azure-lifecycle-stop.yml) -----------
+
+lifecycle_stop_begin() {  # <env> <rg>  -- normal Stop from READY/IN_USE/FAILED_*
+  local env="$1" rg="$2" state row
+  state=$(lifecycle_state_of "$env") || return 1
+  case "$state" in READY|IN_USE|FAILED_START|FAILED_STOP) ;; *) echo "::error::cannot stop from $state" >&2; return 1 ;; esac
+  row=$(lifecycle_row_read "$env" state) || return 1
+  lc_cli evaluate-stop --environment "$env" --current-row-json "$row" \
+    --migration-executions-json "$(migration_executions_json "$rg" "noetva-${env}-eus2-migrate")" \
+    --deploy-runs-json "$(deploy_runs_json)" >/dev/null || { echo "::error::stop preconditions refused" >&2; return 1; }
+  ownership_acquire "$env" STOP || return 1
+  lifecycle_transition "$env" DRAIN_REQUESTED || return 1
+  _stop_database_online "$env" "$rg"
+}
+
+# The DORMANT fingerprint must come from the live database. If PostgreSQL is
+# already Stopped (an interrupted Stop that stopped it, or a contained
+# FAILED_START), start it under this STOP ownership before verification; the
+# apps stop first, so no client connects. An unreadable state refuses.
+_stop_database_online() {  # <env> <rg>
+  local server="noetva-${1}-eus2-pg" pg
+  pg=$(postgres_state "$2" "$server" 2>/dev/null || echo UNREADABLE)
+  case "$pg" in
+    Ready) return 0 ;;
+    Stopped) mutate_with_ownership "$1" pg_start "$server" postgres_start_wait "$2" "$server" ;;
+    *) echo "::error::PostgreSQL is $pg; the Stop cannot fingerprint it" >&2; return 1 ;;
+  esac
+}
+
+# F4: governed recovery of a Stop abandoned in DRAIN_REQUESTED/STOPPING_*.
+# Requires: journal consistency (the state row's operation is the STOP owner),
+# no unresolved intent (reconcile first), and a takeover backed by proof that
+# the previous Stop run completed and settled (enforced by ownership.py).
+lifecycle_stop_recover_begin() {  # <env> <rg>
+  local env="$1" rg="$2" state row own fe be pg
+  state=$(lifecycle_state_of "$env") || return 1
+  case "$state" in DRAIN_REQUESTED|STOPPING_APPLICATION|STOPPING_VERIFYING_DATA|STOPPING_DATABASE) ;;
+    *) echo "::error::nothing to recover: state is $state" >&2; return 1 ;; esac
+  row=$(lifecycle_row_read "$env" state) || return 1
+  own=$(lifecycle_row_read "$env" ownership) || return 1
+  [ "$(lc_json "$own" "d.get('ownerKind')")" = "STOP" ] && [ "$(lc_json "$own" "d.get('ownerOperationId')")" = "$(lc_json "$row" "d.get('operationId')")" ] \
+    || { echo "::error::ownership and state journal are inconsistent; refusing recovery" >&2; return 1; }
+  [ -z "$(lc_json "$own" "d.get('pendingMutationId') or ''")" ] && [ "$(lc_json "$own" "d.get('condition')")" = "CLEAR" ] \
+    || { echo "::error::the interrupted Stop has an unresolved mutation: run Reconcile (action=reconcile-mutation) first" >&2; return 1; }
+  fe=$(containerapp_running_status "$rg" "noetva-${env}-eus2-frontend" 2>/dev/null || echo UNREADABLE)
+  be=$(containerapp_running_status "$rg" "noetva-${env}-eus2-backend" 2>/dev/null || echo UNREADABLE)
+  pg=$(postgres_state "$rg" "noetva-${env}-eus2-pg" 2>/dev/null || echo UNREADABLE)
+  case "$fe $be $pg" in *UNREADABLE*) echo "::error::actual app/database state could not be established; refusing recovery" >&2; return 1 ;; esac
+  echo "recovering interrupted Stop from $state; observed frontend=$fe backend=$be postgres=$pg"
+  ownership_acquire "$env" STOP || return 1
+  lifecycle_fail_current_operation "$env" "interrupted Stop taken over for governed recovery" || return 1
+  lifecycle_transition "$env" DRAIN_REQUESTED || return 1
+  _stop_database_online "$env" "$rg"
+}
+
+lifecycle_stop_apps() {  # <env> <rg>  -- idempotent: already-Stopped apps are not touched
+  local env="$1" rg="$2" app name
+  lifecycle_transition "$env" STOPPING_APPLICATION || return 1
+  for app in frontend backend; do
+    name="noetva-${env}-eus2-${app}"
+    [ "$(containerapp_running_status "$rg" "$name" 2>/dev/null || echo UNREADABLE)" = "Stopped" ] && continue
+    mutate_with_ownership "$env" app_stop "$name" containerapp_stop_wait "$rg" "$name" || return 1
+  done
+  lifecycle_transition "$env" STOPPING_VERIFYING_DATA
+}
+
+lifecycle_stop_database() {  # <env> <rg> <verify-evidence-file>
+  local env="$1" rg="$2" evidence="$3" server="noetva-${1}-eus2-pg"
+  local -a stopped_at=()
+  lifecycle_transition "$env" STOPPING_DATABASE || return 1
+  if [ "$(postgres_state "$rg" "$server" 2>/dev/null || echo UNREADABLE)" != "Stopped" ]; then
+    mutate_with_ownership "$env" pg_stop "$server" postgres_stop_wait "$rg" "$server" || return 1
+    stopped_at=(--pg-stopped-at "$(lifecycle_utc_now)")
+  fi
+  # When PostgreSQL was already stopped (recovery), its stop time is unknown:
+  # none is recorded and the auto-restart risk is treated pessimistically.
+  lifecycle_transition "$env" DORMANT ${stopped_at[@]+"${stopped_at[@]}"} \
+    --fingerprint-evidence-json "$(cat "$evidence")" --verify-image "$NOETVA_VERIFY_IMAGE" || return 1
+  ownership_release "$env"
+}
+
+# F5: release an abandoned ownership on a STEADY environment without touching
+# any resource, once its run is proven completed and no intent is unresolved.
+lifecycle_release_abandoned() {  # <env>
+  local env="$1" own state status
+  state=$(lifecycle_state_of "$env") || return 1
+  case "$state" in READY|IN_USE|DORMANT) ;; *) echo "::error::release-abandoned only applies to steady states (state is $state)" >&2; return 1 ;; esac
+  own=$(lifecycle_row_read "$env" ownership) || return 1
+  status=$(lc_cli ownership status --ownership-row-json "$own")
+  [ "$(lc_json "$status" "d['held']")" = "True" ] && [ "$(lc_json "$status" "d['deadlinePassed']")" = "True" ] \
+    || { echo "::error::no abandoned ownership to release" >&2; return 1; }
+  ownership_acquire "$env" RECONCILE_MUTATION || return 1
+  ownership_release "$env"
+  echo "::notice::abandoned ownership released; no Azure resource was changed"
 }
 
 # ---- monitor heartbeat (CDD-095 s.16) -------------------------------------------

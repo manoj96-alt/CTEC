@@ -12,6 +12,7 @@ on:
 permissions:
   id-token: write   # OIDC federation to Azure -- no client secret anywhere
   contents: read
+  actions: read     # read-only: takeover evidence (F4/F5)
 
 concurrency:
   group: lifecycle-demo
@@ -26,6 +27,7 @@ jobs:
     environment: demo
     env:
       NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
 
@@ -48,21 +50,9 @@ jobs:
           state=$(lifecycle_state_of demo)
           case "$state" in READY|IN_USE) ;; *) echo "::error::demo is $state; the Golden restore requires READY/IN_USE"; exit 1 ;; esac
           ownership_acquire demo DEPLOY
-          echo "" > "$RUNNER_TEMP/execution"
-          restore_start_wait() {
-            local started name status waited=0
-            started=$(az containerapp job start --name "noetva-demo-eus2-golden-restore" --resource-group "rg-noetva-demo" --output json) || return 1
-            name=$(lc_json "$started" "d.get('name')"); [ -n "$name" ] || return 2
-            echo "$name" > "$RUNNER_TEMP/execution"
-            while [ "$waited" -lt 900 ]; do
-              status=$(az containerapp job execution show --name "noetva-demo-eus2-golden-restore" --resource-group "rg-noetva-demo" \
-                --job-execution-name "$name" --query properties.status -o tsv 2>/dev/null || echo QUERY_ERROR)
-              case "$status" in Succeeded|Failed|Stopped|Degraded) return 0 ;; esac
-              sleep 10; waited=$((waited + 10))
-            done
-            return 2
-          }
-          mutate_with_ownership demo golden_restore_start "noetva-demo-eus2-golden-restore" restore_start_wait || exit 1
+          export NOETVA_LAST_EXECUTION_FILE="$RUNNER_TEMP/execution"; : > "$NOETVA_LAST_EXECUTION_FILE"
+          JOB=noetva-demo-eus2-golden-restore
+          mutate_with_ownership demo golden_restore_start "$JOB" containerapp_job_start_wait rg-noetva-demo "$JOB" 900 || exit 1
           name=$(cat "$RUNNER_TEMP/execution")
           status=$(az containerapp job execution show --name "noetva-demo-eus2-golden-restore" --resource-group "rg-noetva-demo" \
             --job-execution-name "$name" --query properties.status -o tsv)

@@ -2,10 +2,17 @@ name: Stop Noetva Environment
 
 # CDD-095 AZCO-I1: governed READY/IN_USE/FAILED_* -> DORMANT.
 # Dispatchable by an operator AND reusable (workflow_call) by the nightly
-# sweep, so the stop sequence exists exactly once. Production and staging are
-# structurally absent. Every Azure mutation runs under STOP ownership via
-# mutate_with_ownership; the database is fingerprinted (db-verify, no other
-# sessions) after the apps stop and BEFORE PostgreSQL stops (L-10, s.13.9).
+# sweep, so the stop sequence exists exactly once (in az_lifecycle_ops.sh).
+# Production and staging are structurally absent. Every Azure mutation runs
+# under STOP ownership via mutate_with_ownership; the database is fingerprinted
+# (db-verify, no other sessions) after the apps stop and BEFORE PostgreSQL
+# stops (L-10, s.13.9).
+#
+# F4 governed recovery: a Stop interrupted in DRAIN_REQUESTED/STOPPING_* is
+# resumed ONLY with recover_interrupted=true and confirm=RECOVER-STOP-<env>,
+# and only when the state/ownership journal is consistent, no mutation is
+# unresolved (otherwise Reconcile first), and the previous Stop's run is
+# proven completed and settled. Already-stopped resources are not touched.
 on:
   workflow_dispatch:
     inputs:
@@ -14,6 +21,16 @@ on:
         required: true
         type: choice
         options: [dev, demo]
+      recover_interrupted:
+        description: "Recover a Stop interrupted in DRAIN_REQUESTED/STOPPING_* (requires confirm)"
+        required: false
+        type: boolean
+        default: false
+      confirm:
+        description: "For recovery only: RECOVER-STOP-<environment>"
+        required: false
+        type: string
+        default: ""
   workflow_call:
     inputs:
       environment:
@@ -43,6 +60,8 @@ jobs:
     env:
       ENV_NAME: ${{ inputs.environment }}
       RG: rg-noetva-${{ inputs.environment }}
+      RECOVER: ${{ inputs.recover_interrupted == true }}
+      CONFIRM: ${{ inputs.confirm }}
       NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
       NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
       NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
@@ -58,31 +77,23 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Preconditions (fail closed), acquire STOP ownership, DRAIN_REQUESTED
+      - name: Begin -- preconditions (fail closed), STOP ownership, DRAIN_REQUESTED (or governed recovery)
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
           lifecycle_require_env "$ENV_NAME"
-          state=$(lifecycle_state_of "$ENV_NAME")
-          case "$state" in READY|IN_USE|FAILED_START|FAILED_STOP) ;; *) echo "::error::cannot stop from $state"; exit 1 ;; esac
-          row=$(lifecycle_row_read "$ENV_NAME" state)
-          lc_cli evaluate-stop --environment "$ENV_NAME" --current-row-json "$row" \
-            --migration-executions-json "$(migration_executions_json "$RG" "noetva-${ENV_NAME}-eus2-migrate")" \
-            --deploy-runs-json "$(deploy_runs_json)" >/dev/null || { echo "::error::stop preconditions refused (see above)"; exit 1; }
-          ownership_acquire "$ENV_NAME" STOP
-          lifecycle_transition "$ENV_NAME" DRAIN_REQUESTED
+          if [ "$RECOVER" = "true" ]; then
+            [ "$CONFIRM" = "RECOVER-STOP-${ENV_NAME}" ] || { echo "::error::recovery requires confirm=RECOVER-STOP-${ENV_NAME}"; exit 1; }
+            lifecycle_stop_recover_begin "$ENV_NAME" "$RG"
+          else
+            lifecycle_stop_begin "$ENV_NAME" "$RG"
+          fi
 
-      - name: STOPPING_APPLICATION -- stop frontend and backend (app-level stop)
+      - name: STOPPING_APPLICATION -- stop frontend and backend (app-level stop, idempotent)
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
-          lifecycle_transition "$ENV_NAME" STOPPING_APPLICATION
-          for app in frontend backend; do
-            name="noetva-${ENV_NAME}-eus2-${app}"
-            mutate_with_ownership "$ENV_NAME" app_stop "$name" containerapp_stop_wait "$RG" "$name" \
-              || { echo "::error::$app did not reach Stopped"; exit 1; }
-          done
-          lifecycle_transition "$ENV_NAME" STOPPING_VERIFYING_DATA
+          lifecycle_stop_apps "$ENV_NAME" "$RG"
 
       - name: Azure login (verification executor -- may start ONLY the db-verify job)
         uses: azure/login@v2
@@ -112,13 +123,7 @@ jobs:
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
-          lifecycle_transition "$ENV_NAME" STOPPING_DATABASE
-          server="noetva-${ENV_NAME}-eus2-pg"
-          mutate_with_ownership "$ENV_NAME" pg_stop "$server" postgres_stop_wait "$RG" "$server" \
-            || { echo "::error::PostgreSQL did not reach Stopped"; exit 1; }
-          lifecycle_transition "$ENV_NAME" DORMANT --pg-stopped-at "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" \
-            --fingerprint-evidence-json "$(cat "$RUNNER_TEMP/verify-evidence.json")" --verify-image "$NOETVA_VERIFY_IMAGE"
-          ownership_release "$ENV_NAME"
+          lifecycle_stop_database "$ENV_NAME" "$RG" "$RUNNER_TEMP/verify-evidence.json"
           echo "::notice::DORMANT; content fingerprint recorded."
 
       - name: On failure -- record FAILED_STOP if still owned; never force-release a pending intent
@@ -128,11 +133,8 @@ jobs:
           source infra/azure/lifecycle/az_lifecycle_ops.sh
           [ -n "${NOETVA_OPERATION_ID:-}" ] || { echo "no ownership was acquired; nothing to record"; exit 1; }
           state=$(lifecycle_state_of "$ENV_NAME" || echo "UNREADABLE")
-          case "$state" in
-            DRAIN_REQUESTED|STOPPING_APPLICATION|STOPPING_VERIFYING_DATA|STOPPING_DATABASE)
-              lifecycle_transition "$ENV_NAME" FAILED_STOP --error "stop failed at $state (see run ${GITHUB_RUN_ID})" \
-                || echo "::warning::could not record FAILED_STOP" ;;
-          esac
+          lifecycle_fail_current_operation "$ENV_NAME" "stop failed at $state (see run ${GITHUB_RUN_ID})" \
+            || echo "::warning::could not record FAILED_STOP (an unresolved mutation blocks it: run Reconcile)"
           ownership_release "$ENV_NAME" || true
-          echo "::error::Stop failed from $state. The restart monitor will contain cost (PostgreSQL re-stop) for FAILED_* states."
+          echo "::error::Stop failed from $state. The restart monitor contains PostgreSQL cost for FAILED_* states."
           exit 1

@@ -17,6 +17,7 @@ on:
 permissions:
   id-token: write
   contents: read
+  actions: read   # read-only: proves an abandoned owner's run completed before any takeover (F4/F5)
 
 env:
   NOETVA_LIFECYCLE_ACTOR: ${{ github.actor }}
@@ -38,6 +39,7 @@ jobs:
       NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
       NOETVA_HEARTBEAT_INGEST_URL: ${{ secrets.NOETVA_HEARTBEAT_INGEST_URL }}
       CONFIGURED: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID != '' }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
 
@@ -77,21 +79,35 @@ jobs:
             echo "::error::OUTCOME_UNKNOWN for more than 2 h: run RECONCILE_MUTATION"; exit 1
           fi
           held=$(lc_json "$own" "d['held']")
-          if [ "$(lc_json "$own" "d['deadlinePassed']")" = "True" ]; then
-            # A-04: an operation abandoned past its deadline (e.g. a Start never
-            # attested). Containment may take over only now, and only if no
-            # intent is unresolved (enforced by ownership_acquire).
-            if ! ownership_acquire "$ENV_NAME" CONTAINMENT; then
+          # F5: abandoned operations. Containment applies ONLY to a non-steady
+          # Start/Baseline/failed state; a READY/IN_USE environment is never
+          # stopped because an operation (e.g. a deployment) was abandoned, and an
+          # abandoned Stop is recovered by the Stop workflow. Taking over requires
+          # proof the abandoned run completed (enforced by ownership_acquire).
+          abandoned=$(lc_cli abandoned-action --environment "$ENV_NAME" --current-row-json "$row" --ownership-row-json "$ownrow" | jq -r .action)
+          case "$abandoned" in
+            NONE) ;;
+            CONTAIN)
+              if ! ownership_acquire "$ENV_NAME" CONTAINMENT; then
+                heartbeat_post REFUSED "$pg" "$state" "$condition" || true
+                echo "::error::abandoned $state operation could not be contained (its run is not proven completed, or an intent is unresolved)"; exit 1
+              fi
+              lifecycle_contain "$ENV_NAME" "$RG" || exit 1
+              lifecycle_fail_current_operation "$ENV_NAME" "operation deadline passed; contained by restart monitor"
+              lifecycle_metadata "$ENV_NAME" --pg-restopped --pg-monitor-state ""
+              ownership_release "$ENV_NAME"
+              heartbeat_post ACTION_TAKEN Stopped "$state" CLEAR
+              echo "::warning::abandoned $state operation contained (apps and PostgreSQL stopped)"; exit 0 ;;
+            ALERT_STEADY_ENVIRONMENT)
               heartbeat_post REFUSED "$pg" "$state" "$condition" || true
-              echo "::error::abandoned operation could not be contained"; exit 1
-            fi
-            lifecycle_contain "$ENV_NAME" "$RG" || exit 1
-            lifecycle_fail_current_operation "$ENV_NAME" "operation deadline passed; contained by restart monitor"
-            lifecycle_metadata "$ENV_NAME" --pg-restopped --pg-monitor-state ""
-            ownership_release "$ENV_NAME"
-            heartbeat_post ACTION_TAKEN Stopped "$state" CLEAR
-            echo "::warning::abandoned $state operation contained (apps and PostgreSQL stopped)"; exit 0
-          fi
+              echo "::error::$ENV_NAME is $state with an abandoned operation's ownership: nothing was stopped. Run Reconcile (action=release-abandoned) after confirming its run completed."; exit 1 ;;
+            ALERT_STOP_RECOVERY)
+              heartbeat_post REFUSED "$pg" "$state" "$condition" || true
+              echo "::error::$ENV_NAME has an abandoned Stop in $state: run Stop with recover_interrupted=true."; exit 1 ;;
+            *)
+              heartbeat_post REFUSED "$pg" "$state" "$condition" || true
+              echo "::error::$ENV_NAME has an abandoned operation with an unresolved mutation: run Reconcile (action=reconcile-mutation)."; exit 1 ;;
+          esac
           case "$verdict" in
             OK)
               if [ "$held" = "False" ] && [ "$(lc_json "$row" "d.get('pgMonitorState') or ''")" != "" ]; then lifecycle_metadata "$ENV_NAME" --pg-monitor-state ""; fi

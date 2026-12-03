@@ -64,6 +64,7 @@ jobs:
     env:
       ENV_NAME: ${{ inputs.environment }}
       NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
 
@@ -165,28 +166,17 @@ jobs:
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
-          echo "" > "$RUNNER_TEMP/execution"
-          job_update() { az containerapp job update -g "$RG" -n "$JOB" --image "$BACKEND_DIGEST" --output none || return 2; }
-          job_start_wait() {
-            local started name status waited=0
-            started=$(az containerapp job start -g "$RG" -n "$JOB" --output json) || return 1
-            name=$(lc_json "$started" "d.get('name')"); [ -n "$name" ] || return 2
-            echo "$name" > "$RUNNER_TEMP/execution"
-            while [ "$waited" -lt 900 ]; do
-              status=$(az containerapp job execution show -g "$RG" -n "$JOB" --job-execution-name "$name" --query properties.status -o tsv 2>/dev/null || echo QUERY_ERROR)
-              case "$status" in Succeeded|Failed|Stopped|Degraded) return 0 ;; esac
-              sleep 10; waited=$((waited + 10))
-            done
-            return 2
-          }
+          export NOETVA_LAST_EXECUTION_FILE="$RUNNER_TEMP/execution"; : > "$NOETVA_LAST_EXECUTION_FILE"
+          prior=$(containerapp_job_image "$RG" "$JOB")
           if [ "$OWNED" = "true" ]; then
             lifecycle_export NOETVA_OPERATION_KIND DEPLOY
             ownership_continue "$ENV_NAME" "$OP_ID"
-            mutate_with_ownership "$ENV_NAME" job_update "$JOB" job_update || exit 1
-            mutate_with_ownership "$ENV_NAME" migration_job_start "$JOB" job_start_wait || exit 1
+            MUT_EXPECTED="$BACKEND_DIGEST" MUT_PRIOR="$prior" \
+              mutate_with_ownership "$ENV_NAME" job_update "$JOB" containerapp_job_update_wait "$RG" "$JOB" "$BACKEND_DIGEST" || exit 1
+            mutate_with_ownership "$ENV_NAME" migration_job_start "$JOB" containerapp_job_start_wait "$RG" "$JOB" 900 || exit 1
           else
-            job_update || exit 1
-            job_start_wait || exit 1
+            containerapp_job_update_wait "$RG" "$JOB" "$BACKEND_DIGEST" || exit 1
+            containerapp_job_start_wait "$RG" "$JOB" 900 || exit 1
           fi
           name=$(cat "$RUNNER_TEMP/execution")
           status=$(az containerapp job execution show -g "$RG" -n "$JOB" --job-execution-name "$name" --query properties.status -o tsv)
@@ -219,16 +209,20 @@ jobs:
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
-          app_update() { az containerapp update -g "$RG" -n "$1" --image "$2" --output none || return 2; }
           if [ "$OWNED" = "true" ]; then
             lifecycle_export NOETVA_OPERATION_KIND DEPLOY
             ownership_continue "$ENV_NAME" "$OP_ID"
-            mutate_with_ownership "$ENV_NAME" app_update "noetva-${ENV_NAME}-eus2-backend" app_update "noetva-${ENV_NAME}-eus2-backend" "$BACKEND_DIGEST" || exit 1
-            mutate_with_ownership "$ENV_NAME" app_update "noetva-${ENV_NAME}-eus2-frontend" app_update "noetva-${ENV_NAME}-eus2-frontend" "$FRONTEND_DIGEST" || exit 1
-          else
-            app_update "noetva-${ENV_NAME}-eus2-backend" "$BACKEND_DIGEST" || exit 1
-            app_update "noetva-${ENV_NAME}-eus2-frontend" "$FRONTEND_DIGEST" || exit 1
           fi
+          for pair in "backend:$BACKEND_DIGEST" "frontend:$FRONTEND_DIGEST"; do
+            app="noetva-${ENV_NAME}-eus2-${pair%%:*}"; image="${pair#*:}"
+            if [ "$OWNED" = "true" ]; then
+              prior=$(containerapp_image "$RG" "$app")
+              MUT_EXPECTED="$image" MUT_PRIOR="$prior" \
+                mutate_with_ownership "$ENV_NAME" app_update "$app" containerapp_update_wait "$RG" "$app" "$image" || exit 1
+            else
+              containerapp_update_wait "$RG" "$app" "$image" || exit 1
+            fi
+          done
 
       - name: Health check (liveness) and unauthenticated OQI request fails closed
         run: |

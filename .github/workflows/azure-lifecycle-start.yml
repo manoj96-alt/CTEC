@@ -22,6 +22,7 @@ concurrency:
 permissions:
   id-token: write
   contents: read
+  actions: read   # read-only: takeover evidence (F4/F5)
 
 env:
   NOETVA_LIFECYCLE_ACTOR: ${{ github.actor }}
@@ -37,6 +38,7 @@ jobs:
       NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
       NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
       NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID: ${{ secrets.NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
 
@@ -118,11 +120,8 @@ jobs:
           source infra/azure/lifecycle/az_lifecycle_ops.sh
           [ -n "${NOETVA_OPERATION_ID:-}" ] || { echo "no ownership was acquired; nothing to record"; exit 1; }
           state=$(lifecycle_state_of "$ENV_NAME" || echo "UNREADABLE")
-          case "$state" in
-            START_REQUESTED|STARTING_DATABASE|STARTING_VERIFYING_DATA|STARTING_APPLICATION|VERIFYING)
-              lifecycle_transition "$ENV_NAME" FAILED_START --error "start failed at $state (see run ${GITHUB_RUN_ID})" \
-                || echo "::warning::could not record FAILED_START" ;;
-          esac
+          lifecycle_fail_current_operation "$ENV_NAME" "start failed at $state (see run ${GITHUB_RUN_ID})" \
+            || echo "::warning::could not record FAILED_START (an unresolved mutation blocks it: run Reconcile)"
           ownership_release "$ENV_NAME" || true
           echo "::error::Start failed from $state. FAILED_START keeps PostgreSQL cost contained by the restart monitor."
           exit 1
