@@ -464,11 +464,13 @@ FAKE_AZ = r'''#!/usr/bin/env python3
 # Fake az for the AZCO V2 suite. ETag-faithful to az CLI 2.84: an empty or
 # '*' --if-match is an UNCONDITIONAL replace; a missing row is exit 3 +
 # ResourceNotFound; a missing table is exit 3 + TableNotFound. Models
-# table-scope RBAC via FAKE_ALLOWED_TABLES and a small Azure "world"
+# table-scope RBAC via FAKE_ALLOWED_TABLES (read) and FAKE_WRITE_TABLES (write;
+# defaults to the read list), and a small Azure "world"
 # (PostgreSQL, apps, jobs/executions, activity log) with failure injection:
 #   FAKE_FAIL_AFTER_ACCEPT=<op>  apply the change, then exit 1 (lost response)
 #   FAKE_FAIL_NO_ACCEPT=<op>     exit 1 now; the change appears on a LATER read
 #   FAKE_SHOW_FAIL=<kind>        every read of that kind fails (polling failure)
+#   FAKE_FAIL_WRITE_TABLE=<table> every write to that table fails (partial writes)
 #   FAKE_UPDATE_DRIFT=1          an update also changes a non-image template property
 import json, os, sys
 from pathlib import Path
@@ -508,6 +510,10 @@ if a[:2] == ["storage", "entity"]:
     op, table = a[2], opt("--table-name")
     if table not in os.environ.get("FAKE_ALLOWED_TABLES", "").split(","):
         print("AuthorizationPermissionMismatch: This request is not authorized to perform this operation.", file=sys.stderr); sys.exit(1)
+    if op != "show" and table not in os.environ.get("FAKE_WRITE_TABLES", os.environ.get("FAKE_ALLOWED_TABLES", "")).split(","):
+        print("AuthorizationPermissionMismatch: This request is not authorized to perform this operation.", file=sys.stderr); sys.exit(1)
+    if op != "show" and os.environ.get("FAKE_FAIL_WRITE_TABLE") == table:
+        print("transient failure writing " + table, file=sys.stderr); sys.exit(1)
     if table not in os.environ.get("FAKE_EXISTING_TABLES", "").split(","):
         print("(TableNotFound) The table specified does not exist.", file=sys.stderr); sys.exit(3)
     tdir = root / table; tdir.mkdir(exist_ok=True)
@@ -676,7 +682,7 @@ ownership_release dev >/dev/null 2>&1 && result unknown-blocks-release FAIL || r
 # 8 a run killed mid-mutation leaves its intent pending (cancellation never releases)
 lifecycle_row_write demo-unused x x x 2>/dev/null
 own_clean='{}'
-rm -f "$FAKE_TABLE_DIR/noetvalifecycledev/noetva-ownership.json"
+rm -f "$FAKE_TABLE_DIR/noetvaownershipdev/noetva-ownership.json"
 ownership_acquire dev START >/dev/null
 bash -c 'source "%(ops)s"; mut_kill() { kill -9 $$; }; mutate_with_ownership dev pg_start pg mut_kill' >/dev/null 2>&1
 pend=$(lifecycle_row_read dev ownership | jq -r '.pendingMutationId // ""')
@@ -699,14 +705,15 @@ lifecycle_utc_now() {  # deterministic clock: +6 minutes per call
 }
 OVREOF
 source "$OVR"
-export NOETVA_POLL_SECONDS=300 NOETVA_RECONCILE_GAP_SECONDS=0 NOETVA_VERIFY_IMAGE=verify@sha256:v2
+export NOETVA_POLL_SECONDS=300 NOETVA_RECONCILE_GAP_SECONDS=0 NOETVA_VERIFY_IMAGE=verify@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
 T="$FAKE_TABLE_DIR/noetvalifecycledev"
+O="$FAKE_TABLE_DIR/noetvaownershipdev"
 EVF="$FAKE_TABLE_DIR/../evidence.json"
 echo '{"status":"PASS","contentFingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","specVersion":"1","runtimeMetadata":{}}' > "$EVF"
 world() { echo "$1" > "$FAKE_TABLE_DIR/world.json"; }
 RUNNING_WORLD='{"pg":{"noetva-dev-eus2-pg":"Ready"},"apps":{"noetva-dev-eus2-frontend":{"runningStatus":"Running","image":"img@sha256:old","provisioningState":"Succeeded"},"noetva-dev-eus2-backend":{"runningStatus":"Running","image":"img@sha256:old","provisioningState":"Succeeded"}},"jobs":{},"activity":[],"delayed":[]}'
 reset_env() {  # fresh DORMANT-adopted dev with the given state and a running world
-  rm -rf "$T" "$FAKE_TABLE_DIR/runs.json" "$FAKE_TABLE_DIR/clock"; : > "$FAKE_TABLE_DIR/calls.log"
+  rm -rf "$T" "$O" "$FAKE_TABLE_DIR/runs.json" "$FAKE_TABLE_DIR/clock"; : > "$FAKE_TABLE_DIR/calls.log"
   unset NOETVA_OPERATION_ID NOETVA_FENCING_TOKEN NOETVA_OPERATION_KIND FAKE_FAIL_AFTER_ACCEPT FAKE_FAIL_NO_ACCEPT FAKE_SHOW_FAIL
   world "$RUNNING_WORLD"
   lifecycle_row_write dev state "$(lc_cli adopt-dormant --environment dev --confirm ADOPT-DORMANT-dev --actor v2 --evidence-json "$ev" | jq -c .entity)" INSERT >/dev/null
@@ -719,7 +726,7 @@ age_ownership() {  # simulate 5 h passing for the current owner (lease, deadline
 p=sys.argv[1]; r=json.load(open(p))
 for k in ("acquiredAt","leaseExpiresAt","operationDeadlineAt","pendingMutationIssuedAt","unknownSince"):
     if r.get(k): r[k]=(d.datetime.fromisoformat(r[k])-d.timedelta(hours=5)).isoformat()
-json.dump(r, open(p, "w"))' "$T/noetva-ownership.json"
+json.dump(r, open(p, "w"))' "$O/noetva-ownership.json"
 }
 own() { lifecycle_row_read dev ownership | jq -r ".$1 // \"\""; }
 st() { lifecycle_row_read dev state | jq -r .state; }
@@ -856,7 +863,7 @@ STOPPED_WORLD='{"pg":{"noetva-dev-eus2-pg":"Stopped"},"apps":{"noetva-dev-eus2-f
 trust_a() {  # a DORMANT env whose LAST TRUSTED fingerprint is A, everything stopped
   reset_env DORMANT
   world "$STOPPED_WORLD"
-  python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.update(contentFingerprint=sys.argv[2], schemaFingerprint="s1", fingerprintSpecVersion="1", fingerprintServerVersionNum="170004", fingerprintVerifyImage="verify@sha256:v2", baselineOrigin="ADOPTED_MANUAL"); json.dump(d, open(p, "w"))' "$T/noetva-state.json" "$FPA"
+  python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.update(contentFingerprint=sys.argv[2], schemaFingerprint="s1", fingerprintSpecVersion="1", fingerprintServerVersionNum="170004", fingerprintVerifyImage="verify@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", baselineOrigin="ADOPTED_MANUAL"); json.dump(d, open(p, "w"))' "$T/noetva-state.json" "$FPA"
 }
 fld() { lifecycle_row_read dev state | jq -r ".$1 // \"\""; }
 set_world() { world "$(jq -c "$1" "$FAKE_TABLE_DIR/world.json")"; }
@@ -936,7 +943,7 @@ drop
 trust_a; start_to_verification >/dev/null 2>&1
 row=$(lifecycle_row_read dev state); ownrow_now=$(lifecycle_row_read dev ownership)
 res=$(lc_cli record-start-verification --environment dev --current-row-json "$row" --ownership-row-json "$ownrow_now" --evidence-json "$(cat "$EVB")" \
-  --verify-image verify@sha256:v2 --actor v2 --operation-id "$NOETVA_OPERATION_ID" --fencing-token "$NOETVA_FENCING_TOKEN")
+  --verify-image verify@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd --actor v2 --operation-id "$NOETVA_OPERATION_ID" --fencing-token "$NOETVA_FENCING_TOKEN")
 lifecycle_metadata dev --pg-monitor-state "" >/dev/null                  # a concurrent writer moves the ETag
 _write_cli_result dev state "$row" "$res" >/dev/null 2>&1; rc=$?
 stale=$(echo "$row" | jq -r .etag)
@@ -985,7 +992,7 @@ reset_env DORMANT; world "$STOPPED_WORLD"
 ownership_acquire dev BASELINE >/dev/null
 lifecycle_transition dev BASELINE_REQUESTED >/dev/null 2>&1 && lifecycle_transition dev FAILED_BASELINE --error "verify failed" >/dev/null 2>&1 \
   && lifecycle_transition dev BASELINE_REQUESTED >/dev/null 2>&1 && lifecycle_transition dev BASELINE_VERIFYING_DATA >/dev/null 2>&1 \
-  && lifecycle_transition dev DORMANT --fingerprint-evidence-json "$(evidence_of "$FPA")" --verify-image verify@sha256:v2 --baseline-origin ADOPTED_MANUAL >/dev/null 2>&1; ok1=$?
+  && lifecycle_transition dev DORMANT --fingerprint-evidence-json "$(evidence_of "$FPA")" --verify-image verify@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd --baseline-origin ADOPTED_MANUAL >/dev/null 2>&1; ok1=$?
 lifecycle_transition dev BASELINE_REQUESTED >/dev/null 2>&1 && R=FAIL || R=PASS
 drop
 [ "$ok1" = 0 ] && [ "$R" = PASS ] && [ "$(fld contentFingerprint)" = "$FPA" ] && [ "$(fld baselineOrigin)" = ADOPTED_MANUAL ] \
@@ -1014,6 +1021,188 @@ ownership_acquire dev CONTAINMENT >/dev/null && lifecycle_contain dev "$RG" >/de
 drop
 [ "$a" = RELEASE_AND_MONITOR ] && [ "$v" = RESTOP ] && [ "$(wpg)" = Stopped ] && [ "$(fld contentFingerprint)" = "$FPA" ] \
   && result f5-dormant-abandoned-owner-still-restopped PASS || result f5-dormant-abandoned-owner-still-restopped FAIL
+
+# ===== CDD-096 (P-1): ownership / integrity separation, adversarial ============
+as_cicd() { FAKE_WRITE_TABLES=noetvaownershipdev "$@"; }          # CI/CD and verify-exec: ownership writer, state reader
+forge_ownership() { python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)) if sys.argv[3]=="merge" else {"PartitionKey":"noetva","RowKey":"ownership","etag":"W/\"1\""}
+d.update(json.loads(sys.argv[2])); json.dump(d, open(p, "w"))' "$O/noetva-ownership.json" "$1" "${2:-merge}"; }
+
+# P1-SEP-1: CI/CD (and verify-exec) cannot write ANY protected state field
+trust_a; start_to_verification >/dev/null 2>&1
+lifecycle_record_start_verification dev "$(cat "$EVB")" >/dev/null 2>&1                   # integrity failure recorded by id-lifecycle
+drop
+row=$(lifecycle_row_read dev state); et=$(echo "$row" | jq -r .etag); R=PASS
+for field in contentFingerprint integrityFailureAt integrityObservedContentFingerprint dataVerifiedOperationId verifyExecutionName lastReconciliationVerdict state; do
+  forged=$(echo "$row" | jq -c --arg f "$field" 'del(.etag) | .[$f] = (if $f=="state" then "READY" elif $f=="integrityFailureAt" then null else "forged" end)')
+  as_cicd lifecycle_row_write dev state "$forged" "$et" >/dev/null 2>&1 && R=FAIL
+done
+as_cicd lifecycle_metadata dev --pg-monitor-state "" >/dev/null 2>&1 && R=FAIL
+[ "$(fld contentFingerprint)" = "$FPA" ] && [ "$(fld integrityFailureVerdict)" = DATA_FINGERPRINT_MISMATCH ] || R=FAIL
+result p1-cicd-cannot-write-protected-state "$R"
+
+# P1-SEP-2: CI/CD can still read state and run DEPLOY ownership end to end
+reset_env READY
+as_cicd ownership_acquire dev DEPLOY >/dev/null 2>&1 && [ "$(lifecycle_state_of dev)" = READY ] \
+  && as_cicd ownership_renew dev >/dev/null 2>&1 && as_cicd ownership_release dev >/dev/null 2>&1 && R=PASS || R=FAIL
+unset NOETVA_OPERATION_ID; result p1-cicd-deploy-ownership-still-works "$R"
+
+# P1-SEP-3: the verification executor writes intents but never the state row
+reset_env STARTING_VERIFYING_DATA
+ownership_acquire dev START >/dev/null
+mut_noop() { return 0; }
+as_cicd mutate_with_ownership dev verify_job_start j mut_noop >/dev/null 2>&1 && ok1=0 || ok1=1
+as_cicd lifecycle_record_start_verification dev "$(evidence_of "$FPA")" >/dev/null 2>&1 && ok2=1 || ok2=0
+drop
+[ "$ok1" = 0 ] && [ "$ok2" = 0 ] && [ -z "$(fld dataVerifiedOperationId)" ] && R=PASS || R=FAIL
+result p1-verify-exec-intents-but-no-state-write "$R"
+
+# P1-FORGE-1: a forged ownership row (impersonating the Start operation) cannot reach READY or clear integrity
+trust_a; start_to_verification >/dev/null 2>&1
+lifecycle_record_start_verification dev "$(cat "$EVB")" >/dev/null 2>&1
+op=$(fld operationId); drop
+forge_ownership "{\"ownerOperationId\":\"$op\",\"ownerKind\":\"START\",\"fencingToken\":\"99\",\"condition\":\"CLEAR\",\"leaseExpiresAt\":\"2099-01-01T00:00:00+00:00\",\"acquiredAt\":\"2026-01-01T00:00:00+00:00\",\"operationDeadlineAt\":\"2099-01-01T00:00:00+00:00\",\"ownerRunId\":\"x\",\"ownerActor\":\"forger\",\"ownerRunAttempt\":\"1\"}"
+R=PASS
+for target in READY STARTING_APPLICATION START_REQUESTED DRAIN_REQUESTED; do
+  NOETVA_OPERATION_ID=$op NOETVA_FENCING_TOKEN=99 lifecycle_transition dev $target >/dev/null 2>&1 && R=FAIL
+done
+NOETVA_OPERATION_ID=$op NOETVA_FENCING_TOKEN=99 lifecycle_record_start_verification dev "$(evidence_of "$FPA")" >/dev/null 2>&1 && R=FAIL
+[ "$(st)" = FAILED_START ] && [ "$(fld contentFingerprint)" = "$FPA" ] && [ -n "$(fld integrityFailureAt)" ] || R=FAIL
+result p1-forged-impersonation-cannot-bypass-integrity "$R"
+
+# P1-FORGE-2: a forged "unknown cleared / released" row cannot turn a mismatch into trust
+forge_ownership '{"condition":"CLEAR","pendingMutationId":null,"releasedAt":"2026-01-01T00:00:00+00:00","leaseExpiresAt":"2000-01-01T00:00:00+00:00"}'
+ownership_acquire dev START >/dev/null 2>&1
+lifecycle_transition dev START_REQUESTED >/dev/null 2>&1 && R=FAIL || R=PASS
+drop; [ "$(fld contentFingerprint)" = "$FPA" ] || R=FAIL
+result p1-forged-release-cannot-restart-over-mismatch "$R"
+
+# P1-FORGE-3: a malformed ownership row fails closed for every reader
+forge_ownership '{"ownerKind":"NOT_A_KIND","fencingToken":"x"}' replace
+ownership_acquire dev CONTAINMENT >/dev/null 2>&1 && R=FAIL || R=PASS
+lc_cli ownership status --ownership-row-json "$(lifecycle_row_read dev ownership)" >/dev/null 2>&1 && R=FAIL
+unset NOETVA_OPERATION_ID; result p1-malformed-ownership-fails-closed "$R"
+
+# P1-XTAB-1: the reconciliation record precedes the ownership clear; a failed clear is re-run idempotently
+reset_env READY
+ownership_acquire dev DEPLOY >/dev/null
+IFS=$'\t' read -r e p sha < <(update_contract_pair "$(containerapp_job_contract "$RG" noetva-dev-eus2-migrate)" img@sha256:new)
+MUT_EXPECTED="$e" MUT_PRIOR="$p" FAKE_FAIL_AFTER_ACCEPT=job_update \
+  mutate_with_ownership dev job_update noetva-dev-eus2-migrate containerapp_job_update_wait "$RG" noetva-dev-eus2-migrate img@sha256:new "$sha" >/dev/null 2>&1
+unset NOETVA_OPERATION_ID; age_ownership
+FAKE_FAIL_WRITE_TABLE=noetvaownershipdev lifecycle_reconcile_pending dev "$RG" >/dev/null 2>&1; unset NOETVA_OPERATION_ID   # state record written, ownership clear fails
+r1=$(fld lastReconciliationVerdict); p1=$(own pendingMutationId)
+lifecycle_reconcile_pending dev "$RG" >/dev/null 2>&1; unset NOETVA_OPERATION_ID
+[ -n "$p1" ] && [ -z "$(own pendingMutationId)" ] && [ "$(fld lastReconciliationVerdict)" = APPLIED ] && [ "$(fld lastReconciliationKind)" = job_update ] \
+  && R=PASS || R=FAIL
+result p1-reconciliation-record-then-clear-idempotent "$R"
+
+# P1-XTAB-2: each table keeps its own ETag discipline (stale ownership write is a 412)
+reset_env READY
+ownership_acquire dev DEPLOY >/dev/null
+o1=$(lifecycle_row_read dev ownership); stale=$(echo "$o1" | jq -r .etag)
+ownership_renew dev >/dev/null
+lifecycle_row_write dev ownership "$(echo "$o1" | jq -c 'del(.etag) | .ownerKind="STOP"')" "$stale" >/dev/null 2>&1 && R=FAIL || R=PASS
+[ "$(own ownerKind)" = DEPLOY ] || R=FAIL
+drop; result p1-ownership-table-etag-conflict "$R"
+
+# P1-XENV: the dev identities cannot touch demo tables; unknown row keys are refused
+R=PASS
+FAKE_ALLOWED_TABLES=noetvalifecycledev,noetvaownershipdev FAKE_EXISTING_TABLES=noetvalifecycledemo,noetvaownershipdemo,noetvalifecycledev,noetvaownershipdev \
+  lifecycle_row_write demo ownership '{"x":"y"}' INSERT >/dev/null 2>&1 && R=FAIL
+FAKE_ALLOWED_TABLES=noetvalifecycledev,noetvaownershipdev FAKE_EXISTING_TABLES=noetvalifecycledemo,noetvaownershipdemo,noetvalifecycledev,noetvaownershipdev \
+  lifecycle_row_read demo ownership >/dev/null 2>&1 && R=FAIL
+lifecycle_table dev manifest >/dev/null 2>&1 && R=FAIL
+[ "$(lifecycle_table dev state)" = noetvalifecycledev ] && [ "$(lifecycle_table dev ownership)" = noetvaownershipdev ] || R=FAIL
+result p1-cross-environment-and-row-key-refused "$R"
+
+# P1-IMG: an unpinned verify image can never establish or record trust (CDD-096 s.8)
+trust_a; start_to_verification >/dev/null 2>&1
+R=PASS
+NOETVA_VERIFY_IMAGE=verify:latest lifecycle_record_start_verification dev "$(evidence_of "$FPA")" >/dev/null 2>&1 && R=FAIL
+NOETVA_VERIFY_IMAGE=verify@sha256:abc lifecycle_record_start_verification dev "$(evidence_of "$FPA")" >/dev/null 2>&1 && R=FAIL
+before=$(wc -l < "$FAKE_TABLE_DIR/calls.log")
+( NOETVA_VERIFY_CONTRACT_SHA256=x NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID=x NOETVA_VERIFY_IMAGE=verify:latest verify_job_run dev "$RG" ) >/dev/null 2>&1 && R=FAIL
+[ "$(wc -l < "$FAKE_TABLE_DIR/calls.log")" = "$before" ] || R=FAIL                               # refused before any Azure call
+[ -z "$(fld dataVerifiedOperationId)" ] || R=FAIL
+lifecycle_record_start_verification dev "$(evidence_of "$FPA")" >/dev/null 2>&1 || R=FAIL        # the pinned digest still works
+drop; result p1-unpinned-verify-image-establishes-no-trust "$R"
+
+# ===== P1-VM (P1-V03): confused-deputy analysis of a malicious ownership writer =====
+# A forger with ownership write can only (a) abort a lifecycle run at a chosen point
+# (fencing), (b) make a lifecycle actor CONTAIN a non-steady environment (stop =
+# fail-safe direction), (c) make reconciliation adjudicate a substituted intent. None
+# of these starts anything, advances the protected state machine or alters trust.
+mutating_calls() { grep -cE 'flexible-server (start|stop)|containerapp (start|stop|update)|job (start|update)' "$FAKE_TABLE_DIR/calls.log" || true; }
+pg_starts() { grep -c 'flexible-server start' "$FAKE_TABLE_DIR/calls.log" || true; }
+
+# P1-FORGE-4: forged abandonment of a VERIFIED Start -> the monitor only contains; the
+# live Start is fenced out; the revived stale actor cannot change protected state.
+trust_a; start_to_verification >/dev/null 2>&1
+lifecycle_record_start_verification dev "$(evidence_of "$FPA")" >/dev/null 2>&1
+lop=$NOETVA_OPERATION_ID; ltok=$NOETVA_FENCING_TOKEN; verified=$(fld dataVerifiedOperationId); unset NOETVA_OPERATION_ID NOETVA_FENCING_TOKEN
+age_ownership                                                                          # forged: deadline and lease in the past
+a=$(lc_cli abandoned-action --environment dev --current-row-json "$(lifecycle_row_read dev state)" --ownership-row-json "$(lifecycle_row_read dev ownership)" | jq -r .action)
+starts_before=$(pg_starts)
+ownership_acquire dev CONTAINMENT >/dev/null 2>&1 && lifecycle_contain dev "$RG" >/dev/null 2>&1 \
+  && lifecycle_fail_current_operation dev "forged abandonment" >/dev/null 2>&1; cop=$NOETVA_OPERATION_ID; ctok=$NOETVA_FENCING_TOKEN; drop
+R=PASS
+rm -f "$FAKE_TABLE_DIR/mutated-despite-failed-intent"
+NOETVA_OPERATION_ID=$lop NOETVA_FENCING_TOKEN=$ltok mutate_with_ownership dev app_start x mut_marker >/dev/null 2>&1 && R=FAIL   # live Start fenced out
+[ -e "$FAKE_TABLE_DIR/mutated-despite-failed-intent" ] && R=FAIL
+forge_ownership "{\"ownerOperationId\":\"$lop\",\"ownerKind\":\"START\",\"fencingToken\":\"$ltok\",\"condition\":\"CLEAR\",\"leaseExpiresAt\":\"2099-01-01T00:00:00+00:00\",\"operationDeadlineAt\":\"2099-01-01T00:00:00+00:00\",\"releasedAt\":null}"   # forged revival
+for target in STARTING_APPLICATION VERIFYING READY START_REQUESTED; do
+  NOETVA_OPERATION_ID=$lop NOETVA_FENCING_TOKEN=$ltok lifecycle_transition dev $target >/dev/null 2>&1 && R=FAIL
+done
+NOETVA_OPERATION_ID=$lop NOETVA_FENCING_TOKEN=$ltok lifecycle_record_start_verification dev "$(evidence_of "$FPB")" >/dev/null 2>&1 && R=FAIL
+[ "$a" = CONTAIN ] && [ "$(st)" = FAILED_START ] && [ "$(wpg)" = Stopped ] && [ "$(pg_starts)" = "$starts_before" ] \
+  && [ "$(fld contentFingerprint)" = "$FPA" ] && [ "$(fld dataVerifiedOperationId)" = "$verified" ] && [ -z "$(fld integrityFailureAt)" ] || R=FAIL
+forge_ownership '{"condition":"CLEAR","releasedAt":"2026-01-01T00:00:00+00:00","leaseExpiresAt":"2000-01-01T00:00:00+00:00","pendingMutationId":null}'
+result p1-forged-abandonment-only-induces-fail-safe-containment "$R"
+
+# P1-FORGE-5: a substituted pending intent is adjudicated from Azure observations only:
+# nothing is re-issued, the protected record names exactly what was adjudicated, and
+# the trusted fingerprint and READY evidence are untouched.
+trust_a; start_to_verification >/dev/null 2>&1
+mutate_with_ownership dev pg_start "$PG" mut_unknown >/dev/null 2>&1                     # genuine OUTCOME_UNKNOWN
+unset NOETVA_OPERATION_ID NOETVA_FENCING_TOKEN
+forge_ownership '{"pendingMutationKind":"app_stop","pendingMutationTarget":"noetva-dev-eus2-frontend"}'
+age_ownership
+before=$(mutating_calls)
+lifecycle_reconcile_pending dev "$RG" >/dev/null 2>&1; unset NOETVA_OPERATION_ID
+R=PASS
+[ "$(mutating_calls)" = "$before" ] || R=FAIL                                            # never re-issued, never a new mutation
+k=$(fld lastReconciliationKind)
+[ -z "$k" ] || { [ "$k" = app_stop ] && [ "$(fld lastReconciliationTarget)" = noetva-dev-eus2-frontend ]; } || R=FAIL
+[ "$(fld contentFingerprint)" = "$FPA" ] && [ -z "$(fld dataVerifiedOperationId)" ] || R=FAIL
+case "$(st)" in STARTING_VERIFYING_DATA|FAILED_START) ;; *) R=FAIL ;; esac             # never advanced
+result p1-forged-intent-substitution-never-reissues-or-advances "$R"
+
+# P1-FORGE-6: deleting the pending-operation evidence cannot unlock a Start over an
+# unresolved integrity failure, and cannot make a Stop skip its mode (F9 on state).
+trust_a; start_to_verification >/dev/null 2>&1
+lifecycle_record_start_verification dev "$(cat "$EVB")" >/dev/null 2>&1                    # integrity failure (A trusted, B observed)
+drop
+forge_ownership '{"PartitionKey":"noetva","RowKey":"ownership","etag":"W/\"9\""}' replace   # all coordination evidence deleted
+R=PASS
+ownership_acquire dev START >/dev/null 2>&1 && lifecycle_transition dev START_REQUESTED >/dev/null 2>&1 && R=FAIL
+drop
+[ "$(lc_cli stop-mode --environment dev --current-row-json "$(lifecycle_row_read dev state)" | jq -r .mode)" = INTEGRITY_SHUTDOWN ] || R=FAIL
+[ "$(fld contentFingerprint)" = "$FPA" ] && [ -n "$(fld integrityFailureAt)" ] || R=FAIL
+result p1-deleted-ownership-evidence-cannot-unlock-integrity "$R"
+
+# P1-IMG-2 (P1-V04): a verify job whose definition is not EXACTLY the pinned digest never
+# starts (a tag could be moved by a push); refused before any Azure call
+R=PASS
+before=$(wc -l < "$FAKE_TABLE_DIR/calls.log")
+for img in verify:latest "verify@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" ""; do
+  ( _verify_job_json() { jq -cn --arg i "$img" '{id:"/j", properties:{template:{containers:[{image:$i}]}}}'; }
+    NOETVA_VERIFY_CONTRACT_SHA256=x NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID=x verify_job_run dev "$RG" ) >/dev/null 2>&1 && R=FAIL
+done
+( _verify_job_json() { jq -cn --arg i "$NOETVA_VERIFY_IMAGE" '{id:"/j", properties:{template:{containers:[{image:$i}], initContainers:[{image:"busybox:latest"}]}}}'; }
+  NOETVA_VERIFY_CONTRACT_SHA256=x NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID=x verify_job_run dev "$RG" ) >/dev/null 2>&1 && R=FAIL
+[ "$(wc -l < "$FAKE_TABLE_DIR/calls.log")" = "$before" ] || R=FAIL
+_verify_job_image_is_pinned "$(jq -cn --arg i "$NOETVA_VERIFY_IMAGE" '{properties:{template:{containers:[{image:$i}]}}}')" 2>/dev/null || R=FAIL
+result p1-verify-job-must-run-exactly-the-pinned-digest "$R"
 '''
 
 
@@ -1030,7 +1219,7 @@ def check_v2_shim_integration():
         tables.mkdir()
         env = dict(os.environ)
         env.update({"PATH": f"{fake.parent}:{env['PATH']}", "FAKE_TABLE_DIR": str(tables), "NOETVA_LIFECYCLE_STORAGE_ACCOUNT": "fakeaccount",
-                    "FAKE_ALLOWED_TABLES": "noetvalifecycledev", "FAKE_EXISTING_TABLES": "noetvalifecycledev",
+                    "FAKE_ALLOWED_TABLES": "noetvalifecycledev,noetvaownershipdev", "FAKE_EXISTING_TABLES": "noetvalifecycledev,noetvaownershipdev",
                     "PYTHONDONTWRITEBYTECODE": "1", "GITHUB_RUN_ID": "v2-run"})
         env.pop("GITHUB_ENV", None)
         proc = subprocess.run(["bash", "-c", V2_SCRIPT % {"ops": str(OPS)}], capture_output=True, text=True, env=env, timeout=600)

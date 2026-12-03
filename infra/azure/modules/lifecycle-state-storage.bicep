@@ -1,6 +1,11 @@
 // Durable lifecycle state and verification evidence (CDD-095 sections 10.1,
 // 10.2; B-02). One storage account, but strictly per-environment objects:
-//   table     noetvalifecycle<env>        state + ownership rows
+//   table     noetvalifecycle<env>        PROTECTED state row (trusted
+//                                         fingerprint, integrity, READY,
+//                                         reconciliation record): written ONLY
+//                                         by id-lifecycle-<env> (CDD-096 s.9)
+//   table     noetvaownership<env>        coordination (ownership) row:
+//                                         lifecycle, verify-exec, CI/CD
 //   container verify-evidence-<env>       db-verify evidence (version-level
 //                                         immutability, UNLOCKED until the
 //                                         separately authorized CP-LOCK, H-16)
@@ -18,6 +23,7 @@ param logAnalyticsWorkspaceId string
 param environmentPrincipals array
 
 param tableWriterRoleId string
+param tableReaderRoleId string
 param evidenceReaderRoleId string
 param evidenceCreatorRoleId string
 
@@ -62,6 +68,11 @@ resource tables 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-05-
   name: 'noetvalifecycle${p.env}'
 }]
 
+resource ownershipTables 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-05-01' = [for p in environmentPrincipals: {
+  parent: tableService
+  name: 'noetvaownership${p.env}'
+}]
+
 resource evidenceContainers 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = [for p in environmentPrincipals: {
   parent: blobService
   name: 'verify-evidence-${p.env}'
@@ -83,6 +94,8 @@ resource evidenceRetention 'Microsoft.Storage/storageAccounts/blobServices/conta
 
 // ---- per-environment data-plane RBAC at exact object scope ---------------
 
+// State table: id-lifecycle-<env> is the ONLY writer; the verification
+// executor and the CI/CD identity can only read it (CDD-096 s.9.1).
 resource tableLifecycle 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (p, i) in environmentPrincipals: {
   scope: tables[i]
   name: guid(tables[i].id, p.lifecyclePrincipalId, tableWriterRoleId)
@@ -91,14 +104,33 @@ resource tableLifecycle 'Microsoft.Authorization/roleAssignments@2022-04-01' = [
 
 resource tableVerifyExec 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (p, i) in environmentPrincipals: {
   scope: tables[i]
-  name: guid(tables[i].id, p.verifyExecPrincipalId, tableWriterRoleId)
+  name: guid(tables[i].id, p.verifyExecPrincipalId, tableReaderRoleId)
+  properties: { roleDefinitionId: tableReaderRoleId, principalId: p.verifyExecPrincipalId, principalType: 'ServicePrincipal' }
+}]
+
+resource tableCicd 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (p, i) in environmentPrincipals: {
+  scope: tables[i]
+  name: guid(tables[i].id, p.cicdPrincipalId, tableReaderRoleId)
+  properties: { roleDefinitionId: tableReaderRoleId, principalId: p.cicdPrincipalId, principalType: 'ServicePrincipal' }
+}]
+
+// Ownership table: coordination only; the deployment identity may take DEPLOY
+// ownership (CDD-095 s.12.6), so all three participants write it.
+resource ownershipLifecycle 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (p, i) in environmentPrincipals: {
+  scope: ownershipTables[i]
+  name: guid(ownershipTables[i].id, p.lifecyclePrincipalId, tableWriterRoleId)
+  properties: { roleDefinitionId: tableWriterRoleId, principalId: p.lifecyclePrincipalId, principalType: 'ServicePrincipal' }
+}]
+
+resource ownershipVerifyExec 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (p, i) in environmentPrincipals: {
+  scope: ownershipTables[i]
+  name: guid(ownershipTables[i].id, p.verifyExecPrincipalId, tableWriterRoleId)
   properties: { roleDefinitionId: tableWriterRoleId, principalId: p.verifyExecPrincipalId, principalType: 'ServicePrincipal' }
 }]
 
-// The existing deployment identity may only take DEPLOY ownership (s.12.6).
-resource tableCicd 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (p, i) in environmentPrincipals: {
-  scope: tables[i]
-  name: guid(tables[i].id, p.cicdPrincipalId, tableWriterRoleId)
+resource ownershipCicd 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (p, i) in environmentPrincipals: {
+  scope: ownershipTables[i]
+  name: guid(ownershipTables[i].id, p.cicdPrincipalId, tableWriterRoleId)
   properties: { roleDefinitionId: tableWriterRoleId, principalId: p.cicdPrincipalId, principalType: 'ServicePrincipal' }
 }]
 

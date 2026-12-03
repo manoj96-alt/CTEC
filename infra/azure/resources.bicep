@@ -142,6 +142,9 @@ param githubRepository string
 @description('GitHub Actions environment name federated for this Azure environment')
 param githubEnvironmentName string
 
+@description('Immutable GitHub OIDC subject prefix (CDD-096 s.7.1)')
+param githubOidcSubjectPrefix string
+
 // Deterministic lifecycle/FinOps tags (Noetva G-R2 Section AG / I-R2
 // Section 29), computed purely from `environmentName` -- no environment
 // parameter file needed to change for this, and no free-text tag value is
@@ -174,6 +177,9 @@ module identities 'modules/managed-identities.bicep' = {
     tags: tags
     githubRepository: githubRepository
     githubEnvironmentName: githubEnvironmentName
+    githubOidcSubjectPrefix: githubOidcSubjectPrefix
+    // CDD-096 s.7.3: deploy everywhere; the Golden restore only in demo.
+    cicdWorkflowFiles: environmentName == 'demo' ? ['azure-deploy.yml', 'azure-golden-demo-restore.yml'] : ['azure-deploy.yml']
   }
 }
 
@@ -270,7 +276,10 @@ module roleAssignments 'modules/role-assignments.bicep' = {
     frontendPrincipalId: identities.outputs.frontendIdentityPrincipalId
     backendPrincipalId: identities.outputs.backendIdentityPrincipalId
     migrationPrincipalId: identities.outputs.migrationIdentityPrincipalId
-    cicdPrincipalId: identities.outputs.cicdIdentityPrincipalId
+    // CDD-096 s.10.1: named-secret grants exist only once their consumers are
+    // deployed (the operator populates the secrets between the two passes).
+    grantBackendSecrets: deployApplicationTier || deployGoldenRestoreJob
+    grantMigrationSecrets: deployApplicationTier
   }
 }
 
@@ -296,6 +305,8 @@ var backendSecretRefs = [
 ]
 
 module backendApp 'modules/container-app.bicep' = if (deployApplicationTier) {
+  // CDD-096 s.10.1: its Key Vault references resolve only through the named-secret grants.
+  dependsOn: [roleAssignments]
   name: 'backend-app'
   params: {
     name: '${namePrefix}-backend'
@@ -325,6 +336,8 @@ module backendApp 'modules/container-app.bicep' = if (deployApplicationTier) {
 }
 
 module migrationJob 'modules/container-apps-job-migration.bicep' = if (deployApplicationTier) {
+  // CDD-096 s.10.1: its Key Vault references resolve only through the named-secret grants.
+  dependsOn: [roleAssignments]
   name: 'migration-job'
   params: {
     name: '${namePrefix}-migrate'
@@ -423,6 +436,8 @@ module dbBootstrapJob 'modules/container-apps-job-db-bootstrap.bicep' = if (depl
 // `ctec-database-url` (noetva_app role) Key Vault secret -- no new
 // identity, no new DB role, no new secret (CDD-087 §11).
 module goldenRestoreJob 'modules/container-apps-job-golden-restore.bicep' = if (deployGoldenRestoreJob) {
+  // CDD-096 s.10.1: its Key Vault references resolve only through the named-secret grants.
+  dependsOn: [roleAssignments]
   name: 'golden-restore-job'
   params: {
     name: '${namePrefix}-golden-restore'

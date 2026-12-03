@@ -1,0 +1,121 @@
+name: Azure CI/CD Permission Probe
+
+# CDD-096 s.11 -- effective-authorization proof for noetva-<env>-eus2-id-cicd.
+# Manual only (no push/PR trigger). Runs ONLY under the separately authorized
+# runtime steps RT-P1-4/7/9/10 with a TEMPORARY federated credential for this
+# workflow file that the operator creates for the probe and removes afterwards
+# (CDD-096 s.7.3); it is never declared in Bicep.
+#
+# What it does:
+#   * foreign OIDC logins (another identity / environment) that MUST fail (N14/N15),
+#     then `az account clear`, so a foreign session can never be the probing one;
+#   * the evaluator refuses to probe unless the ACTIVE principal is the CI/CD client;
+#   * EXISTING resources are only READ (P2, P6 read, P5 token scope). Every mutating
+#     or secret-returning request targets a reserved `cdd096` name the evaluator
+#     first proves absent (or unreadable), with a malformed JSON body (N1-N15);
+#   * optional class-2 probes ONLY against the operator-created disposable
+#     <prefix>-cdd096-probe-job (isolated_probe_job=true), after the evaluator has
+#     verified it carries no identity, secret, registry credential or volume:
+#     a start that must be denied, and an attempt to attach a protected identity
+#     (N3, N4i);
+#   * OPTIONAL same-image update of frontend/backend/migrate, only with
+#     confirm=PROBE-SAME-IMAGE-<env> (P7: the positive write proof; C-1..C-3).
+# It never starts an existing job, never deletes or reads a secret of an existing
+# resource, and prints verdicts only (no identifiers, tokens, claims or secret
+# values). Verdict PASS exits 0; INCOMPLETE (deferred proof) exits 2; FAIL exits 1.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environment to probe"
+        required: true
+        type: choice
+        options: [dev, demo]
+      confirm:
+        description: "Optional: PROBE-SAME-IMAGE-<environment> enables the same-image update (P7)"
+        required: false
+        type: string
+        default: ""
+      isolated_probe_job:
+        description: "The operator created the disposable <prefix>-cdd096-probe-job (N3/N4i class-2 probes)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: lifecycle-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    # Defense in depth: the workflow-bound credential already requires refs/heads/main.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      CONFIRM: ${{ inputs.confirm }}
+      ISOLATED: ${{ inputs.isolated_probe_job == true }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      HAS_LIFECYCLE: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID != '' }}
+      HAS_VERIFY_EXEC: ${{ secrets.NOETVA_VERIFY_EXEC_CLIENT_ID != '' }}
+      HAS_FOREIGN: ${{ secrets.NOETVA_PROBE_FOREIGN_CLIENT_ID != '' }}
+      NOETVA_PROBE_EXPECTED_CLIENT_ID: ${{ vars.NOETVA_CICD_CLIENT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: N14 -- this workflow must NOT authenticate as the lifecycle identity
+        id: foreign_lifecycle
+        if: env.HAS_LIFECYCLE == 'true'
+        continue-on-error: true
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: N14 -- this workflow must NOT authenticate as the verification executor
+        id: foreign_verify_exec
+        if: env.HAS_VERIFY_EXEC == 'true'
+        continue-on-error: true
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_VERIFY_EXEC_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: N15 -- this environment must NOT authenticate as the other environment's CI/CD identity
+        id: foreign_environment
+        if: env.HAS_FOREIGN == 'true'
+        continue-on-error: true
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_PROBE_FOREIGN_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Discard any foreign session before the CI/CD login
+        if: always()
+        run: az account clear
+
+      - name: Azure login (CI/CD identity, temporary probe credential)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.NOETVA_CICD_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Effective-authorization probes (verdicts only)
+        run: |
+          set -euo pipefail
+          args=(run --environment "$ENV_NAME" --storage-account "${NOETVA_LIFECYCLE_STORAGE_ACCOUNT:-}"
+                --foreign-login "lifecycle=${{ steps.foreign_lifecycle.outcome || 'skipped' }}"
+                --foreign-login "verify-exec=${{ steps.foreign_verify_exec.outcome || 'skipped' }}"
+                --foreign-login "other-environment=${{ steps.foreign_environment.outcome || 'skipped' }}")
+          [ -n "$CONFIRM" ] && args+=(--same-image-confirm "$CONFIRM")
+          [ "$ISOLATED" = "true" ] && args+=(--isolated-probe-job)
+          python3 -I -B infra/azure/cicd/evaluate_permissions.py "${args[@]}"

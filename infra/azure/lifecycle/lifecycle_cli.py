@@ -184,6 +184,13 @@ def cmd_persist_metadata(a) -> dict:
         updates.update(pg_stopped_at=now, db_auto_restart_risk_at=compute_db_auto_restart_risk_at(now), pg_contained_at=now)
     if a.last_error is not None:
         updates["last_error"] = a.last_error or None
+    if a.reconciliation_json:
+        r = json.loads(a.reconciliation_json)
+        if r.get("verdict") not in ("APPLIED", "NOT_APPLIED") or not r.get("kind") or not r.get("target"):
+            raise TransitionRefused("a reconciliation record needs kind, target and a definite verdict")
+        updates.update(last_reconciliation_at=now, last_reconciliation_kind=r["kind"], last_reconciliation_target=r["target"],
+                       last_reconciliation_mutation_id=r.get("mutationId") or None, last_reconciliation_verdict=r["verdict"],
+                       last_reconciliation_detail=str(r.get("detail") or "")[:512])
     return {"entity": row_to_entity(replace(row, **updates)), "etag": row.etag}
 
 
@@ -571,7 +578,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--workflow-run-id", "--error", "--ttl-expires-at", "--pg-stopped-at", "--fingerprint-evidence-json", "--verify-image", "--baseline-origin", "--verify-execution-name")
     add("persist-metadata", cmd_persist_metadata, env, row, ("--actor", {"required": True}), "--workflow-run-id",
         ("--extend-hours", {"type": float, "default": None}), "--hold-until", "--pg-monitor-state",
-        ("--pg-restopped", {"action": "store_true"}), "--last-error")
+        ("--pg-restopped", {"action": "store_true"}), "--last-error", "--reconciliation-json")
     add("adopt-dormant", cmd_adopt_dormant, env, ("--evidence-json", {"required": True}), ("--confirm", {"required": True}),
         ("--actor", {"required": True}), "--workflow-run-id")
     add("evaluate-stop", cmd_evaluate_stop, env, row, "--migration-executions-json", "--deploy-runs-json")
