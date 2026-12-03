@@ -1126,6 +1126,83 @@ before=$(wc -l < "$FAKE_TABLE_DIR/calls.log")
 [ -z "$(fld dataVerifiedOperationId)" ] || R=FAIL
 lifecycle_record_start_verification dev "$(evidence_of "$FPA")" >/dev/null 2>&1 || R=FAIL        # the pinned digest still works
 drop; result p1-unpinned-verify-image-establishes-no-trust "$R"
+
+# ===== P1-VM (P1-V03): confused-deputy analysis of a malicious ownership writer =====
+# A forger with ownership write can only (a) abort a lifecycle run at a chosen point
+# (fencing), (b) make a lifecycle actor CONTAIN a non-steady environment (stop =
+# fail-safe direction), (c) make reconciliation adjudicate a substituted intent. None
+# of these starts anything, advances the protected state machine or alters trust.
+mutating_calls() { grep -cE 'flexible-server (start|stop)|containerapp (start|stop|update)|job (start|update)' "$FAKE_TABLE_DIR/calls.log" || true; }
+pg_starts() { grep -c 'flexible-server start' "$FAKE_TABLE_DIR/calls.log" || true; }
+
+# P1-FORGE-4: forged abandonment of a VERIFIED Start -> the monitor only contains; the
+# live Start is fenced out; the revived stale actor cannot change protected state.
+trust_a; start_to_verification >/dev/null 2>&1
+lifecycle_record_start_verification dev "$(evidence_of "$FPA")" >/dev/null 2>&1
+lop=$NOETVA_OPERATION_ID; ltok=$NOETVA_FENCING_TOKEN; verified=$(fld dataVerifiedOperationId); unset NOETVA_OPERATION_ID NOETVA_FENCING_TOKEN
+age_ownership                                                                          # forged: deadline and lease in the past
+a=$(lc_cli abandoned-action --environment dev --current-row-json "$(lifecycle_row_read dev state)" --ownership-row-json "$(lifecycle_row_read dev ownership)" | jq -r .action)
+starts_before=$(pg_starts)
+ownership_acquire dev CONTAINMENT >/dev/null 2>&1 && lifecycle_contain dev "$RG" >/dev/null 2>&1 \
+  && lifecycle_fail_current_operation dev "forged abandonment" >/dev/null 2>&1; cop=$NOETVA_OPERATION_ID; ctok=$NOETVA_FENCING_TOKEN; drop
+R=PASS
+rm -f "$FAKE_TABLE_DIR/mutated-despite-failed-intent"
+NOETVA_OPERATION_ID=$lop NOETVA_FENCING_TOKEN=$ltok mutate_with_ownership dev app_start x mut_marker >/dev/null 2>&1 && R=FAIL   # live Start fenced out
+[ -e "$FAKE_TABLE_DIR/mutated-despite-failed-intent" ] && R=FAIL
+forge_ownership "{\"ownerOperationId\":\"$lop\",\"ownerKind\":\"START\",\"fencingToken\":\"$ltok\",\"condition\":\"CLEAR\",\"leaseExpiresAt\":\"2099-01-01T00:00:00+00:00\",\"operationDeadlineAt\":\"2099-01-01T00:00:00+00:00\",\"releasedAt\":null}"   # forged revival
+for target in STARTING_APPLICATION VERIFYING READY START_REQUESTED; do
+  NOETVA_OPERATION_ID=$lop NOETVA_FENCING_TOKEN=$ltok lifecycle_transition dev $target >/dev/null 2>&1 && R=FAIL
+done
+NOETVA_OPERATION_ID=$lop NOETVA_FENCING_TOKEN=$ltok lifecycle_record_start_verification dev "$(evidence_of "$FPB")" >/dev/null 2>&1 && R=FAIL
+[ "$a" = CONTAIN ] && [ "$(st)" = FAILED_START ] && [ "$(wpg)" = Stopped ] && [ "$(pg_starts)" = "$starts_before" ] \
+  && [ "$(fld contentFingerprint)" = "$FPA" ] && [ "$(fld dataVerifiedOperationId)" = "$verified" ] && [ -z "$(fld integrityFailureAt)" ] || R=FAIL
+forge_ownership '{"condition":"CLEAR","releasedAt":"2026-01-01T00:00:00+00:00","leaseExpiresAt":"2000-01-01T00:00:00+00:00","pendingMutationId":null}'
+result p1-forged-abandonment-only-induces-fail-safe-containment "$R"
+
+# P1-FORGE-5: a substituted pending intent is adjudicated from Azure observations only:
+# nothing is re-issued, the protected record names exactly what was adjudicated, and
+# the trusted fingerprint and READY evidence are untouched.
+trust_a; start_to_verification >/dev/null 2>&1
+mutate_with_ownership dev pg_start "$PG" mut_unknown >/dev/null 2>&1                     # genuine OUTCOME_UNKNOWN
+unset NOETVA_OPERATION_ID NOETVA_FENCING_TOKEN
+forge_ownership '{"pendingMutationKind":"app_stop","pendingMutationTarget":"noetva-dev-eus2-frontend"}'
+age_ownership
+before=$(mutating_calls)
+lifecycle_reconcile_pending dev "$RG" >/dev/null 2>&1; unset NOETVA_OPERATION_ID
+R=PASS
+[ "$(mutating_calls)" = "$before" ] || R=FAIL                                            # never re-issued, never a new mutation
+k=$(fld lastReconciliationKind)
+[ -z "$k" ] || { [ "$k" = app_stop ] && [ "$(fld lastReconciliationTarget)" = noetva-dev-eus2-frontend ]; } || R=FAIL
+[ "$(fld contentFingerprint)" = "$FPA" ] && [ -z "$(fld dataVerifiedOperationId)" ] || R=FAIL
+case "$(st)" in STARTING_VERIFYING_DATA|FAILED_START) ;; *) R=FAIL ;; esac             # never advanced
+result p1-forged-intent-substitution-never-reissues-or-advances "$R"
+
+# P1-FORGE-6: deleting the pending-operation evidence cannot unlock a Start over an
+# unresolved integrity failure, and cannot make a Stop skip its mode (F9 on state).
+trust_a; start_to_verification >/dev/null 2>&1
+lifecycle_record_start_verification dev "$(cat "$EVB")" >/dev/null 2>&1                    # integrity failure (A trusted, B observed)
+drop
+forge_ownership '{"PartitionKey":"noetva","RowKey":"ownership","etag":"W/\"9\""}' replace   # all coordination evidence deleted
+R=PASS
+ownership_acquire dev START >/dev/null 2>&1 && lifecycle_transition dev START_REQUESTED >/dev/null 2>&1 && R=FAIL
+drop
+[ "$(lc_cli stop-mode --environment dev --current-row-json "$(lifecycle_row_read dev state)" | jq -r .mode)" = INTEGRITY_SHUTDOWN ] || R=FAIL
+[ "$(fld contentFingerprint)" = "$FPA" ] && [ -n "$(fld integrityFailureAt)" ] || R=FAIL
+result p1-deleted-ownership-evidence-cannot-unlock-integrity "$R"
+
+# P1-IMG-2 (P1-V04): a verify job whose definition is not EXACTLY the pinned digest never
+# starts (a tag could be moved by a push); refused before any Azure call
+R=PASS
+before=$(wc -l < "$FAKE_TABLE_DIR/calls.log")
+for img in verify:latest "verify@sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" ""; do
+  ( _verify_job_json() { jq -cn --arg i "$img" '{id:"/j", properties:{template:{containers:[{image:$i}]}}}'; }
+    NOETVA_VERIFY_CONTRACT_SHA256=x NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID=x verify_job_run dev "$RG" ) >/dev/null 2>&1 && R=FAIL
+done
+( _verify_job_json() { jq -cn --arg i "$NOETVA_VERIFY_IMAGE" '{id:"/j", properties:{template:{containers:[{image:$i}], initContainers:[{image:"busybox:latest"}]}}}'; }
+  NOETVA_VERIFY_CONTRACT_SHA256=x NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID=x verify_job_run dev "$RG" ) >/dev/null 2>&1 && R=FAIL
+[ "$(wc -l < "$FAKE_TABLE_DIR/calls.log")" = "$before" ] || R=FAIL
+_verify_job_image_is_pinned "$(jq -cn --arg i "$NOETVA_VERIFY_IMAGE" '{properties:{template:{containers:[{image:$i}]}}}')" 2>/dev/null || R=FAIL
+result p1-verify-job-must-run-exactly-the-pinned-digest "$R"
 '''
 
 

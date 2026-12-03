@@ -454,6 +454,7 @@ verify_job_run() {
   _require_digest_pinned_verify_image || return 1
   job=$(verify_job_name "$env")
   job_json=$(_verify_job_json "$rg" "$job") || { echo "::error::cannot read the verify job definition" >&2; return 1; }
+  _verify_job_image_is_pinned "$job_json" || return 1
   lc_cli verify-contract --job-json "$job_json" --expected-contract-sha256 "$NOETVA_VERIFY_CONTRACT_SHA256" >/dev/null \
     || { echo "::error::verify job definition deviates from the pinned contract; not starting it" >&2; return 1; }
   job_id=$(lc_json "$job_json" "d['id']")
@@ -464,6 +465,7 @@ verify_job_run() {
   name=$(cat "$NOETVA_VERIFY_EXECUTION_FILE"); corr=$(cat "$NOETVA_VERIFY_CORRELATION_FILE")
   execution_json=$(az containerapp job execution show --resource-group "$rg" --name "$job" --job-execution-name "$name" --output json) || return 1
   job_json=$(_verify_job_json "$rg" "$job") || return 1
+  _verify_job_image_is_pinned "$job_json" || return 1
   evidence_file=$(mktemp)
   az storage blob download --account-name "$NOETVA_LIFECYCLE_STORAGE_ACCOUNT" --container-name "verify-evidence-$env" \
     --name "$name.json" --file "$evidence_file" --auth-mode login --output none || { echo "::error::verify evidence not found" >&2; return 1; }
@@ -486,6 +488,18 @@ verify_job_run() {
 _require_digest_pinned_verify_image() {
   [[ "${NOETVA_VERIFY_IMAGE:-}" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] && return 0
   echo "::error::NOETVA_VERIFY_IMAGE must be digest-pinned (<registry>/<repo>@sha256:<64 hex>); refusing" >&2
+  return 1
+}
+
+# CDD-096 s.8 (P1-VM): the job must EXECUTE exactly the pinned digest. A tag in the
+# job definition could be moved by a registry push, so an image that is not
+# byte-for-byte NOETVA_VERIFY_IMAGE never produces evidence (checked before the
+# start and again after the execution).
+_verify_job_image_is_pinned() {  # <job-json>
+  [ "$(echo "$1" | jq -r --arg img "${NOETVA_VERIFY_IMAGE:-}" \
+      '[(.properties.template.containers // [])[].image, (.properties.template.initContainers // [])[].image] | (length > 0 and all(. == $img))' 2>/dev/null)" = true ] \
+    && return 0
+  echo "::error::the verify job does not run exactly NOETVA_VERIFY_IMAGE (digest); refusing" >&2
   return 1
 }
 
