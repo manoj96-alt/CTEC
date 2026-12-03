@@ -244,6 +244,11 @@ def check_verify_image_and_probe() -> None:
              if guard in ops[ops.index(f):ops.index("\n}\n", ops.index(f))]]
     check("[STATIC] P1-verify-image-digest-required-at-trust-boundary",
           "@sha256:[0-9a-f]{64}$" in ops and len(users) == 3, f"guarded: {users}")
+    run = ops[ops.index("verify_job_run() {"):ops.index("\n}\n", ops.index("verify_job_run() {"))]
+    first_start = run.index("mutate_with_ownership")
+    check("[STATIC] P1-verify-job-image-equals-pinned-digest",
+          run.count("_verify_job_image_is_pinned") == 2 and run.index("_verify_job_image_is_pinned") < first_start
+          and "all(. == $img)" in ops, "checked before the start and after the execution")
     policy = read(MODULES / "verify-job-policy.bicep")
     check("[STATIC] P1-verify-image-pinned-by-policy", "template.containers[*].image" in policy and "notEquals: '[parameters(\\'imageReference\\')]'" in policy,
           "E1 denies any other image")
@@ -255,19 +260,40 @@ def check_verify_image_and_probe() -> None:
     check("[STATIC] P1-probe-no-direct-az-mutation", not re.search(r"\baz\s+(containerapp|rest|storage|keyvault|role|identity|acr)\b", runs)
           and "evaluate_permissions.py" in runs, "all calls go through the evaluator")
     matrix = json.loads(read(INFRA / "cicd" / "cicd_permission_matrix.json"))
-    unsafe = [p["id"] for p in matrix["probes"] if p.get("kind", "arm") == "arm" and p["method"] in ("delete",)
-              and not (p.get("onlyIfAbsent") or "absent" in p["path"])]
-    live_starts = [p["id"] for p in matrix["probes"] if p.get("kind", "arm") == "arm" and p["path"].endswith("/start")
-                   and not (p.get("onlyIfAbsent") or "absent" in p["path"] or (p.get("requiresIsolated") and "cdd096-probe-job" in p["path"]))]
+    arm = [p for p in matrix["probes"] if p.get("kind", "arm") == "arm"]
+    # P1-VM (P1-V01): an EXISTING resource is only ever read. Every non-GET request (write, delete,
+    # start, listSecrets, listCredentials) targets a reserved cdd096 name proven absent, or the
+    # disposable probe job. No check-then-act on a real name (TOCTOU) survives.
+    unsafe = [p["id"] for p in arm if p["method"] != "get"
+              and not ((p.get("target") == "absent" and "cdd096" in p["path"])
+                       or (p.get("requiresIsolated") and p["path"].split("/")[-2].endswith("-cdd096-probe-job")))]
+    toctou = [p["id"] for p in matrix["probes"] if "onlyIfAbsent" in p]
+    secret_values = [p["id"] for p in matrix["probes"] if p.get("kind") == "secret-get" and not p["secret"].startswith("cdd096-absent")]
     try:
         json.loads(matrix["invalidBody"])
         parseable = True
     except ValueError:
         parseable = False
-    check("[STATIC] P1-probe-matrix-non-mutating", not unsafe and not live_starts and not parseable,
-          f"unsafe deletes={unsafe} live starts={live_starts} parseable body={parseable}")
+    check("[STATIC] P1-probe-matrix-non-mutating", not unsafe and not toctou and not parseable,
+          f"non-GET on a real resource={unsafe} check-then-act={toctou} parseable body={parseable}")
+    check("[STATIC] P1-probe-matrix-never-returns-secrets", not secret_values,
+          f"secret value reads={secret_values}; listSecrets/listCredentials only on reserved absent names")
+    declared = [str(f.relative_to(INFRA)) for f in all_bicep() if "cdd096" in read(f).lower()]
+    check("[STATIC] P1-probe-reserved-names-never-declared", not declared, ", ".join(declared) or "no cdd096 resource in any Bicep")
     ev = read(INFRA / "cicd" / "evaluate_permissions.py")
     check("[STATIC] P1-same-image-confirm-gated", 'f"PROBE-SAME-IMAGE-{a.environment}"' in ev, "confirm string required")
+    # P1-VM (P1-V02): evidence validity.
+    check("[STATIC] P1-probe-evidence-structured-codes-only",
+          not re.search(r"\\b40[034]\\b", ev) and '"AuthorizationFailure"' not in ev.split("_RBAC_DENIAL_CODES")[1].split("\n")[0]
+          and "def isolated_job_safe" in ev and "def verify_principal" in ev and "INCOMPLETE" in ev,
+          "no bare-status inference; network AuthorizationFailure is not RBAC; isolated-job safety and principal binding present")
+    clear = next((i for i, s in enumerate(doc["jobs"]["probe"]["steps"]) if str(s.get("run", "")).strip() == "az account clear"), None)
+    cicd_login = next((i for i, s in enumerate(doc["jobs"]["probe"]["steps"]) if "NOETVA_CICD_CLIENT_ID" in str(s.get("with", {}))), None)
+    check("[STATIC] P1-probe-session-bound-to-cicd-on-main",
+          clear is not None and cicd_login is not None and clear < cicd_login
+          and doc["jobs"]["probe"].get("if") == "github.ref == 'refs/heads/main'"
+          and "NOETVA_PROBE_EXPECTED_CLIENT_ID" in str(doc["jobs"]["probe"].get("env", {})),
+          "foreign sessions cleared before the CI/CD login; main only; expected principal passed")
 
 
 def check_bicep_builds() -> None:

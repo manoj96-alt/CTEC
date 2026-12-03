@@ -7,18 +7,22 @@ name: Azure CI/CD Permission Probe
 # (CDD-096 s.7.3); it is never declared in Bicep.
 #
 # What it does:
-#   * foreign OIDC logins (another identity / environment) that MUST fail (N14/N15);
-#   * reads and class-1 probes: every PUT/PATCH/POST carries a MALFORMED JSON
-#     body (never parseable, never applied), DELETEs and db-verify starts target
-#     only absent resources, and NO probe starts an existing job (N1-N12, P2-P6);
+#   * foreign OIDC logins (another identity / environment) that MUST fail (N14/N15),
+#     then `az account clear`, so a foreign session can never be the probing one;
+#   * the evaluator refuses to probe unless the ACTIVE principal is the CI/CD client;
+#   * EXISTING resources are only READ (P2, P6 read, P5 token scope). Every mutating
+#     or secret-returning request targets a reserved `cdd096` name the evaluator
+#     first proves absent (or unreadable), with a malformed JSON body (N1-N15);
 #   * optional class-2 probes ONLY against the operator-created disposable
-#     <prefix>-cdd096-probe-job (isolated_probe_job=true): a real start that must
-#     be denied, and an attempt to attach a protected identity (N3, N4i);
-#   * registry token-scope check (push+pull granted; delete/unlock not) (P5);
+#     <prefix>-cdd096-probe-job (isolated_probe_job=true), after the evaluator has
+#     verified it carries no identity, secret, registry credential or volume:
+#     a start that must be denied, and an attempt to attach a protected identity
+#     (N3, N4i);
 #   * OPTIONAL same-image update of frontend/backend/migrate, only with
-#     confirm=PROBE-SAME-IMAGE-<env> (P7; resolves the C-1..C-3 grants).
-# It never starts a job for real, never deletes, and prints verdicts only (no
-# identifiers, tokens, claims or secret values).
+#     confirm=PROBE-SAME-IMAGE-<env> (P7: the positive write proof; C-1..C-3).
+# It never starts an existing job, never deletes or reads a secret of an existing
+# resource, and prints verdicts only (no identifiers, tokens, claims or secret
+# values). Verdict PASS exits 0; INCOMPLETE (deferred proof) exits 2; FAIL exits 1.
 on:
   workflow_dispatch:
     inputs:
@@ -48,6 +52,8 @@ concurrency:
 
 jobs:
   probe:
+    # Defense in depth: the workflow-bound credential already requires refs/heads/main.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
     env:
@@ -58,6 +64,7 @@ jobs:
       HAS_LIFECYCLE: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID != '' }}
       HAS_VERIFY_EXEC: ${{ secrets.NOETVA_VERIFY_EXEC_CLIENT_ID != '' }}
       HAS_FOREIGN: ${{ secrets.NOETVA_PROBE_FOREIGN_CLIENT_ID != '' }}
+      NOETVA_PROBE_EXPECTED_CLIENT_ID: ${{ vars.NOETVA_CICD_CLIENT_ID }}
     steps:
       - uses: actions/checkout@v4
 
@@ -90,6 +97,10 @@ jobs:
           client-id: ${{ secrets.NOETVA_PROBE_FOREIGN_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Discard any foreign session before the CI/CD login
+        if: always()
+        run: az account clear
 
       - name: Azure login (CI/CD identity, temporary probe credential)
         uses: azure/login@v2

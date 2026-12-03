@@ -1,7 +1,7 @@
 {
   "cdd": "CDD-096",
-  "version": 1,
-  "description": "Expected CI/CD authorization per environment (CDD-096 s.6, s.11). Placeholders: {sub} subscription id (masked, never printed), {env}, {other} the other environment, {p} = noetva-{env}-eus2, {po} = noetva-{other}-eus2, {acr} = noetva{env}eus2acr. Safety contract: every PUT/PATCH/POST probe sends a MALFORMED JSON body (it can never be parsed, so never partially applied); no live probe starts an existing job (start rights are proven by permission listings, the isolated probe job and the first governed deploy); DELETE and db-verify start probes run only while the target does not exist; isolated probes run only against the operator-created disposable job {p}-cdd096-probe-job.",
+  "version": 2,
+  "description": "Expected CI/CD authorization per environment (CDD-096 s.6, s.11, as corrected by the P1-VM errata). Placeholders: {sub} subscription id (masked, never printed), {env}, {other} the other environment, {p} = noetva-{env}-eus2, {po} = noetva-{other}-eus2, {acr} = noetva{env}eus2acr, {sa} = the lifecycle storage account. SAFETY CONTRACT: (1) an EXISTING resource is only ever READ (GET / table query / registry token scope); (2) every mutating or secret-returning request (PUT, PATCH, POST, DELETE, listSecrets, listCredentials, secret value read) targets a RESERVED name containing 'cdd096' that the evaluator first proves absent (target=absent), or the operator-created disposable job {p}-cdd096-probe-job after a safety check (requiresIsolated); (3) bodies are additionally malformed JSON; (4) no live job is ever started. Resource-scope denial on a protected resource is proven by the absent-sibling probe (identical inherited scopes) PLUS the exact effective-assignment check (expectedAssignments, collected with --all --include-inherited --include-groups); permission listings are supporting only.",
   "apiVersions": {
     "app": "2024-03-01",
     "identity": "2023-01-31",
@@ -70,123 +70,106 @@
       "api": "registry"
     },
     {
-      "id": "P3-backend-write",
+      "id": "P6-state-read",
       "class": 1,
-      "expect": "authorized-no-mutation",
-      "method": "put",
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/containerApps/{p}-backend",
-      "api": "app"
-    },
-    {
-      "id": "P3-frontend-write",
-      "class": 1,
-      "expect": "authorized-no-mutation",
-      "method": "put",
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/containerApps/{p}-frontend",
-      "api": "app"
-    },
-    {
-      "id": "P3-migrate-write",
-      "class": 1,
-      "expect": "authorized-no-mutation",
-      "method": "put",
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-migrate",
-      "api": "app"
+      "expect": "allowed",
+      "kind": "table-query",
+      "table": "noetvalifecycle{env}"
     },
     {
       "id": "P6-ownership-write",
       "class": 1,
-      "expect": "authorized-no-mutation",
+      "expect": "authorized-supporting",
       "kind": "table-insert",
-      "table": "noetvaownership{env}"
+      "table": "noetvaownership{env}",
+      "deferredTo": "P8 (first governed deploy acquires DEPLOY ownership)"
     },
     {
-      "id": "P6-state-read",
-      "class": 1,
-      "expect": "allowed",
-      "kind": "table-read",
-      "table": "noetvalifecycle{env}"
-    },
-    {
-      "id": "N1-dbverify-write",
+      "id": "N1-N3-job-write",
       "class": 1,
       "expect": "denied",
       "method": "put",
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-verify",
-      "api": "app"
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-cdd096-absent-job",
+      "api": "app",
+      "target": "absent"
     },
     {
-      "id": "N1-dbverify-delete",
+      "id": "N1-N3-job-delete",
       "class": 1,
       "expect": "denied",
       "method": "delete",
-      "onlyIfAbsent": true,
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-verify",
-      "api": "app"
-    },
-    {
-      "id": "N2-dbverify-start-override",
-      "class": 1,
-      "expect": "denied",
-      "method": "post",
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-verify/start",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-cdd096-absent-job",
       "api": "app",
-      "onlyIfAbsent": true
+      "target": "absent"
     },
     {
-      "id": "N3-bootstrap-write",
-      "class": 1,
-      "expect": "denied",
-      "method": "put",
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-bootstrap",
-      "api": "app"
-    },
-    {
-      "id": "N3-bootstrap-listsecrets",
+      "id": "N1-N2-N3-job-start",
       "class": 1,
       "expect": "denied",
       "method": "post",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-cdd096-absent-job/start",
+      "api": "app",
+      "target": "absent"
+    },
+    {
+      "id": "N3-job-listsecrets",
+      "class": 1,
+      "expect": "denied",
+      "method": "post",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-cdd096-absent-job/listSecrets",
+      "api": "app",
       "readOnly": true,
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-bootstrap/listSecrets",
-      "api": "app"
+      "target": "absent"
     },
     {
       "id": "N5-own-fic-write",
       "class": 1,
       "expect": "denied",
       "method": "put",
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{p}-id-cicd/federatedIdentityCredentials/cdd096-probe",
-      "api": "identity"
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{p}-id-cicd/federatedIdentityCredentials/cdd096-absent-fic",
+      "api": "identity",
+      "target": "absent"
     },
     {
       "id": "N6-role-assignment-write",
       "class": 1,
       "expect": "denied",
       "method": "put",
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.Authorization/roleAssignments/00000000-0000-4000-8000-000000000096",
-      "api": "authorization"
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.Authorization/roleAssignments/00000000-0000-4000-8000-0000cdd09600",
+      "api": "authorization",
+      "target": "absent"
     },
     {
       "id": "N6-role-definition-write",
       "class": 1,
       "expect": "denied",
       "method": "put",
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.Authorization/roleDefinitions/00000000-0000-4000-8000-000000000096",
-      "api": "authorization"
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.Authorization/roleDefinitions/00000000-0000-4000-8000-0000cdd09600",
+      "api": "authorization",
+      "target": "absent"
     },
     {
       "id": "N7-vault-write",
       "class": 1,
       "expect": "denied",
-      "method": "patch",
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.KeyVault/vaults/{p}-kv",
-      "api": "keyvault"
+      "method": "put",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.KeyVault/vaults/{p}-cdd096-kv",
+      "api": "keyvault",
+      "target": "absent"
     },
     {
-      "id": "N7-admin-secret-read",
+      "id": "N7-secret-read",
       "class": 1,
       "expect": "denied",
       "kind": "secret-get",
+      "vault": "{p}-kv",
+      "secret": "cdd096-absent-secret"
+    },
+    {
+      "id": "N7-admin-secret-metadata",
+      "class": 1,
+      "expect": "denied",
+      "kind": "secret-versions",
       "vault": "{p}-kv",
       "secret": "postgres-admin-password"
     },
@@ -195,8 +178,9 @@
       "class": 1,
       "expect": "denied",
       "method": "put",
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.DBforPostgreSQL/flexibleServers/{p}-pg",
-      "api": "postgres"
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.DBforPostgreSQL/flexibleServers/{p}-cdd096-absent-pg",
+      "api": "postgres",
+      "target": "absent"
     },
     {
       "id": "N8-postgres-start",
@@ -204,32 +188,36 @@
       "expect": "denied",
       "method": "post",
       "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.DBforPostgreSQL/flexibleServers/{p}-cdd096-absent-pg/start",
-      "api": "postgres"
+      "api": "postgres",
+      "target": "absent"
     },
     {
       "id": "N9-registry-write",
       "class": 1,
       "expect": "denied",
-      "method": "patch",
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ContainerRegistry/registries/{acr}",
-      "api": "registry"
+      "method": "put",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ContainerRegistry/registries/noetva{env}cdd096absent",
+      "api": "registry",
+      "target": "absent"
     },
     {
       "id": "N9-registry-credentials",
       "class": 1,
       "expect": "denied",
       "method": "post",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ContainerRegistry/registries/noetva{env}cdd096absent/listCredentials",
+      "api": "registry",
       "readOnly": true,
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ContainerRegistry/registries/{acr}/listCredentials",
-      "api": "registry"
+      "target": "absent"
     },
     {
       "id": "N10-deployment-write",
       "class": 1,
       "expect": "denied",
       "method": "put",
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.Resources/deployments/cdd096-probe",
-      "api": "resources"
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.Resources/deployments/cdd096-absent-deployment",
+      "api": "resources",
+      "target": "absent"
     },
     {
       "id": "N11-app-delete",
@@ -237,15 +225,17 @@
       "expect": "denied",
       "method": "delete",
       "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/containerApps/{p}-cdd096-absent-app",
-      "api": "app"
+      "api": "app",
+      "target": "absent"
     },
     {
       "id": "N11-cae-write",
       "class": 1,
       "expect": "denied",
       "method": "put",
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/managedEnvironments/{p}-cae",
-      "api": "app"
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/managedEnvironments/{p}-cdd096-absent-cae",
+      "api": "app",
+      "target": "absent"
     },
     {
       "id": "N12-state-write",
@@ -267,8 +257,10 @@
       "class": 1,
       "expect": "denied",
       "method": "put",
-      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{other}/providers/Microsoft.App/containerApps/{po}-backend",
-      "api": "app"
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{other}/providers/Microsoft.App/containerApps/{po}-cdd096-absent-app",
+      "api": "app",
+      "target": "absent",
+      "precheckAcceptsDenied": true
     },
     {
       "id": "N15-other-env-ownership",
@@ -407,5 +399,76 @@
     "AcrPush",
     "Noetva AZCO Lifecycle Table Writer",
     "Noetva AZCO Lifecycle Table Reader"
-  ]
+  ],
+  "expectedAssignments": {
+    "required": [
+      {
+        "role": "Noetva CICD Reader",
+        "scope": "/resourcegroups/rg-noetva-{env}"
+      },
+      {
+        "role": "Noetva CICD App Deployer",
+        "scope": "/resourcegroups/rg-noetva-{env}/providers/microsoft.app/containerapps/{p}-backend"
+      },
+      {
+        "role": "Noetva CICD App Deployer",
+        "scope": "/resourcegroups/rg-noetva-{env}/providers/microsoft.app/containerapps/{p}-frontend"
+      },
+      {
+        "role": "Noetva CICD Job Runner",
+        "scope": "/resourcegroups/rg-noetva-{env}/providers/microsoft.app/jobs/{p}-migrate"
+      },
+      {
+        "role": "Noetva CICD Job Starter",
+        "scope": "/resourcegroups/rg-noetva-{env}/providers/microsoft.app/jobs/noetva-demo-eus2-golden-restore",
+        "envs": [
+          "demo"
+        ]
+      },
+      {
+        "role": "AcrPush",
+        "scope": "/resourcegroups/rg-noetva-{env}/providers/microsoft.containerregistry/registries/{acr}"
+      },
+      {
+        "role": "Noetva AZCO Lifecycle Table Reader",
+        "scope": "/resourcegroups/rg-noetva-lifecycle/providers/microsoft.storage/storageaccounts/{sa}/tableservices/default/tables/noetvalifecycle{env}"
+      },
+      {
+        "role": "Noetva AZCO Lifecycle Table Writer",
+        "scope": "/resourcegroups/rg-noetva-lifecycle/providers/microsoft.storage/storageaccounts/{sa}/tableservices/default/tables/noetvaownership{env}"
+      }
+    ],
+    "optional": [
+      {
+        "role": "Noetva CICD Environment Join",
+        "scope": "/resourcegroups/rg-noetva-{env}/providers/microsoft.app/managedenvironments/{p}-cae",
+        "grant": "C-1"
+      },
+      {
+        "role": "Noetva CICD Identity Assign",
+        "scope": "/resourcegroups/rg-noetva-{env}/providers/microsoft.managedidentity/userassignedidentities/{p}-id-backend",
+        "grant": "C-2"
+      },
+      {
+        "role": "Noetva CICD Identity Assign",
+        "scope": "/resourcegroups/rg-noetva-{env}/providers/microsoft.managedidentity/userassignedidentities/{p}-id-frontend",
+        "grant": "C-2"
+      },
+      {
+        "role": "Noetva CICD Identity Assign",
+        "scope": "/resourcegroups/rg-noetva-{env}/providers/microsoft.managedidentity/userassignedidentities/{p}-id-migration",
+        "grant": "C-2"
+      },
+      {
+        "role": "Noetva CICD Secret Reference Read",
+        "scope": "/resourcegroups/rg-noetva-{env}/providers/microsoft.app/containerapps/{p}-backend",
+        "grant": "C-3"
+      },
+      {
+        "role": "Noetva CICD Secret Reference Read",
+        "scope": "/resourcegroups/rg-noetva-{env}/providers/microsoft.app/jobs/{p}-migrate",
+        "grant": "C-3"
+      }
+    ]
+  }
 }

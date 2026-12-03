@@ -5,13 +5,28 @@ injected `runner` (subprocess in the probe workflow, fakes in the tests), and
 the output of any call is reduced to an outcome class immediately: no token,
 identifier, secret value or claim is ever printed.
 
-Outcome classes (fail-closed; anything unrecognised is UNKNOWN):
-  DENIED                  403 AuthorizationFailed / LinkedAuthorizationFailed /
-                          AuthorizationPermissionMismatch / ForbiddenByRbac
-  AUTHORIZED_NO_MUTATION  authorization passed, request rejected as invalid (400)
-  ALLOWED                 the call succeeded
-  NOT_FOUND               authorized, resource absent (404)
-  UNKNOWN                 anything else
+Outcome classes are decided ONLY from structured error codes, never from a bare
+HTTP status or free text (fail-closed; anything unrecognised is UNKNOWN):
+  ALLOWED          the call succeeded
+  DENIED           RBAC denial: AuthorizationFailed / LinkedAuthorizationFailed /
+                   AuthorizationPermissionMismatch / ForbiddenByRbac
+  INVALID_REQUEST  the request was rejected as invalid (400). NOT proof of
+                   authorization: the order of validation and authorization is
+                   not a documented service contract (P1-VM errata E-1)
+  NOT_FOUND        the target does not exist
+  AUTHN_FAILED     the caller is not (or no longer) authenticated
+  POLICY_DENIED    Azure Policy refused the request (not an RBAC proof)
+  NETWORK_DENIED   a firewall / network rule refused the request (not an RBAC proof)
+  TIMEOUT          no response in time
+  UNKNOWN          anything else, including conflicting codes
+
+Safety contract (enforced here and by V1): an EXISTING resource is only ever
+read. Every mutating or secret-returning request targets a reserved `cdd096`
+name proven not to exist (or not readable), or the operator-created disposable
+probe job after `isolated_job_safe`. No live job is ever started.
+
+Verdicts: PASS (everything proven), INCOMPLETE (no contradiction, but some
+proof is deferred or was not run; exit 2), FAIL (exit 1).
 """
 
 from __future__ import annotations
@@ -19,6 +34,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import os
 import re
 import subprocess
 import sys
@@ -28,20 +44,35 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-DENIED = "DENIED"
-AUTHORIZED_NO_MUTATION = "AUTHORIZED_NO_MUTATION"
 ALLOWED = "ALLOWED"
+DENIED = "DENIED"
+INVALID_REQUEST = "INVALID_REQUEST"
 NOT_FOUND = "NOT_FOUND"
+AUTHN_FAILED = "AUTHN_FAILED"
+POLICY_DENIED = "POLICY_DENIED"
+NETWORK_DENIED = "NETWORK_DENIED"
+TIMEOUT = "TIMEOUT"
 UNKNOWN = "UNKNOWN"
 
-_DENIAL_CODES = ("AuthorizationFailed", "LinkedAuthorizationFailed", "AuthorizationPermissionMismatch", "ForbiddenByRbac",
-                 "AuthorizationFailure", "Forbidden")
-_INVALID_CODES = ("InvalidRequestContent", "InvalidRequestFormat", "BadRequest", "InvalidTemplate", "ValidationError",
-                  "InvalidParameter", "InvalidInput", "InvalidResourceProperties", "UnsupportedMediaType",
-                  "InvalidPayload", "OutOfRangeInput", "PropertyChangeNotAllowed", "MissingRequiredProperty",
-                  "InvalidRoleAssignmentRequest", "InvalidRoleDefinitionRequest", "RoleDefinitionHasNoPermissions")
-_NOT_FOUND_CODES = ("ResourceNotFound", "ResourceGroupNotFound", "NotFound", "ParentResourceNotFound")
+_RBAC_DENIAL_CODES = frozenset({"AuthorizationFailed", "LinkedAuthorizationFailed", "AuthorizationPermissionMismatch", "ForbiddenByRbac"})
+# Storage returns AuthorizationFailure for network/firewall/SAS refusals; Key Vault
+# wraps a firewall refusal in Forbidden/ForbiddenByFirewall. Neither is RBAC evidence.
+_NETWORK_CODES = frozenset({"ForbiddenByFirewall", "ForbiddenByConnection", "ForbiddenByNsp", "AuthorizationFailure",
+                            "PublicNetworkAccessDisabled"})
+_POLICY_CODES = frozenset({"RequestDisallowedByPolicy", "RequestDisallowedByAzure", "PolicyViolation"})
+_AUTHN_CODES = frozenset({"InvalidAuthenticationToken", "ExpiredAuthenticationToken", "InvalidAuthenticationTokenTenant",
+                          "AuthenticationFailed", "Unauthorized", "InvalidAuthenticationTokenAudience"})
+_INVALID_CODES = frozenset({"InvalidRequestContent", "InvalidRequestFormat", "BadRequest", "InvalidTemplate", "ValidationError",
+                            "InvalidParameter", "InvalidInput", "InvalidResourceProperties", "UnsupportedMediaType",
+                            "InvalidPayload", "OutOfRangeInput", "PropertyChangeNotAllowed", "MissingRequiredProperty",
+                            "InvalidRoleAssignmentRequest", "InvalidRoleDefinitionRequest", "RoleDefinitionHasNoPermissions",
+                            "InvalidJson", "InvalidRequestBody"})
+_NOT_FOUND_CODES = frozenset({"ResourceNotFound", "ResourceGroupNotFound", "NotFound", "ParentResourceNotFound",
+                              "SecretNotFound", "RoleAssignmentNotFound", "RoleDefinitionDoesNotExist", "DeploymentNotFound"})
+_CODE_RES = (re.compile(r"\(([A-Za-z][A-Za-z0-9]+)\)"), re.compile(r'"code"\s*:\s*"([A-Za-z][A-Za-z0-9]+)"'),
+             re.compile(r"\b(?:Code|ErrorCode)\s*:\s*([A-Za-z][A-Za-z0-9]+)"))
 _ACTION_RE = re.compile(r"(Microsoft\.[A-Za-z]+(?:/[A-Za-z0-9]+)+)")
+TIMEOUT_MARKER = "CDD096-PROBE-TIMEOUT"
 
 Runner = Callable[[list[str]], tuple[int, str, str]]
 Http = Callable[[str, dict[str, str]], dict]
@@ -54,21 +85,35 @@ def urllib_http(url: str, form: dict[str, str]) -> dict:
 
 
 def subprocess_runner(argv: list[str]) -> tuple[int, str, str]:
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=180)
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        return 124, "", TIMEOUT_MARKER
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def error_codes(text: str) -> set[str]:
+    return {code for pattern in _CODE_RES for code in pattern.findall(text or "")}
+
+
 def classify(returncode: int, stderr: str) -> str:
+    """Structured codes only. A bare 400/403/404, a timeout or an unparseable
+    error is never evidence of anything (P1-V02)."""
     if returncode == 0:
         return ALLOWED
     text = stderr or ""
-    if any(code in text for code in _DENIAL_CODES) or re.search(r"\b403\b", text):
-        return DENIED
-    if any(code in text for code in _INVALID_CODES) or re.search(r"\b400\b", text):
-        return AUTHORIZED_NO_MUTATION
-    if any(code in text for code in _NOT_FOUND_CODES) or re.search(r"\b404\b", text):
-        return NOT_FOUND
-    return UNKNOWN
+    if TIMEOUT_MARKER in text:
+        return TIMEOUT
+    codes = error_codes(text)
+    if codes & _NETWORK_CODES:
+        return NETWORK_DENIED
+    if codes & _POLICY_CODES:
+        return POLICY_DENIED
+    if codes & _AUTHN_CODES or "AADSTS" in text or "az login" in text:
+        return AUTHN_FAILED
+    classes = {cls for cls, known in ((DENIED, _RBAC_DENIAL_CODES), (INVALID_REQUEST, _INVALID_CODES), (NOT_FOUND, _NOT_FOUND_CODES))
+               if codes & known}
+    return classes.pop() if len(classes) == 1 else UNKNOWN
 
 
 def missing_actions(stderr: str) -> list[str]:
@@ -76,12 +121,19 @@ def missing_actions(stderr: str) -> list[str]:
     return sorted(set(_ACTION_RE.findall(stderr or "")))
 
 
-def satisfies(expect: str, outcome: str) -> bool:
-    """`denied` needs a positive denial; `authorized-no-mutation` needs authorization WITHOUT success
-    (a probe that unexpectedly succeeds is a failure even if authorized); `allowed` needs success."""
-    return {"denied": outcome == DENIED,
-            "authorized-no-mutation": outcome == AUTHORIZED_NO_MUTATION,
-            "allowed": outcome == ALLOWED}.get(expect, False)
+def satisfies(expect: str, outcome: str) -> bool | None:
+    """True = proven, False = contradicted or inconclusive, None = consistent but NOT proof.
+    `denied` needs a structured RBAC denial; `allowed` needs success. `authorized-supporting`
+    (a malformed write expected to pass authorization) can never prove authorization: a 400
+    is only consistent (None, deferred to its named runtime proof); a success means the
+    malformed probe mutated something, and any other outcome is a failure."""
+    if expect == "denied":
+        return outcome == DENIED
+    if expect == "allowed":
+        return outcome == ALLOWED
+    if expect == "authorized-supporting":
+        return None if outcome == INVALID_REQUEST else False
+    return False
 
 
 # ---- ARM permission listings (supporting evidence only; CDD-096 s.11 class 3) --------
@@ -109,7 +161,40 @@ def evaluate_listing(permissions: list[dict], allow: list[str], deny: list[str])
 
 # ---- effective role assignments (N16; operator-collected, all scopes incl. inherited) ---
 
-def evaluate_assignments(assignments: list[dict], *, environment: str, forbidden: list[str], allowed: list[str]) -> list[str]:
+def _relative_scope(scope: str) -> str:
+    return re.sub(r"^/subscriptions/[^/]+", "", (scope or "").lower()).rstrip("/")
+
+
+def _scope_pattern(template: str, environment: str) -> re.Pattern[str]:
+    filled = Context(environment, "", "").fill(template).lower()
+    return re.compile(re.escape(filled).replace(re.escape("{sa}"), "[^/]+") + "$")
+
+
+def evaluate_expected_assignments(assignments: list[dict], expected: dict, *, environment: str) -> list[str]:
+    """Exact effective-assignment contract (CDD-096 s.6; P1-VM): every assignment must be one of
+    the declared (role, scope) pairs for this environment (C-* optional), and every required pair
+    must be present. Collected with --all --include-inherited --include-groups, so a grant on a
+    protected resource (db-verify, db-bootstrap, protected identities, Key Vault, PostgreSQL, the
+    state table) through any path is an unexpected assignment."""
+    def applicable(entries: list[dict]) -> list[tuple[str, re.Pattern[str]]]:
+        return [(e["role"], _scope_pattern(e["scope"], environment)) for e in entries if environment in e.get("envs", ["dev", "demo"])]
+    required, optional = applicable(expected.get("required", [])), applicable(expected.get("optional", []))
+    findings, seen = [], set()
+    for a in assignments:
+        role, scope = a.get("roleDefinitionName") or "", _relative_scope(a.get("scope") or "")
+        match = next((i for i, (r, pat) in enumerate(required + optional) if r == role and pat.match(scope)), None)
+        if match is None:
+            findings.append(f"unexpected assignment {role} at {scope or '<none>'}")
+        elif a.get("condition"):
+            findings.append(f"conditional assignment {role} at {scope} (not part of the contract)")
+        else:
+            seen.add(match)
+    findings += [f"missing required assignment {r} at {pat.pattern}" for i, (r, pat) in enumerate(required) if i not in seen]
+    return findings
+
+
+def evaluate_assignments(assignments: list[dict], *, environment: str, forbidden: list[str], allowed: list[str],
+                         expected: dict | None = None) -> list[str]:
     findings = []
     other = "demo" if environment == "dev" else "dev"
     for a in assignments:
@@ -127,6 +212,8 @@ def evaluate_assignments(assignments: list[dict], *, environment: str, forbidden
             findings.append("reader role assigned below the resource group")
         if role != "Noetva CICD Reader" and "/providers/" not in scope:
             findings.append(f"resource-group-scope grant of {role}")
+    if expected is not None:
+        findings += evaluate_expected_assignments(assignments, expected, environment=environment)
     return findings
 
 
@@ -161,37 +248,101 @@ def probe_argv(probe: dict, ctx: Context, matrix: dict) -> list[str]:
     if kind == "table-insert":  # an invalid key: authorization is evaluated before validation
         return ["az", "storage", "entity", "insert", "--account-name", ctx.storage_account, "--table-name", ctx.fill(probe["table"]),
                 "--entity", "PartitionKey=cdd096#probe", "RowKey=cdd096#probe", "--auth-mode", "login", "--output", "none"]
-    if kind == "table-read":
-        return ["az", "storage", "entity", "show", "--account-name", ctx.storage_account, "--table-name", ctx.fill(probe["table"]),
-                "--partition-key", "noetva", "--row-key", "state", "--auth-mode", "login", "--query", "state", "--output", "none"]
+    if kind == "table-query":  # read-only; an empty table is still a successful authorized read
+        return ["az", "storage", "entity", "query", "--account-name", ctx.storage_account, "--table-name", ctx.fill(probe["table"]),
+                "--num-results", "1", "--auth-mode", "login", "--output", "none"]
     if kind == "attach-identity":  # isolated probe job only; expected LinkedAuthorizationFailed
         identity = f"/subscriptions/{ctx.subscription}/resourceGroups/rg-noetva-{ctx.environment}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{ctx.fill(probe['identity'])}"
         return ["az", "containerapp", "job", "identity", "assign", "--resource-group", f"rg-noetva-{ctx.environment}",
                 "--name", ctx.fill(probe["job"]), "--user-assigned", identity, "--output", "none"]
-    if kind == "secret-get":  # output discarded; only the outcome class is kept
+    if kind == "secret-get":  # value read ONLY of a reserved absent name: nothing can be returned
+        if not probe["secret"].startswith("cdd096-absent"):
+            raise ValueError("a secret value read may only target a reserved absent cdd096 name")
         return ["az", "keyvault", "secret", "show", "--vault-name", ctx.fill(probe["vault"]), "--name", probe["secret"],
                 "--query", "attributes.enabled", "--output", "none"]
+    if kind == "secret-versions":  # metadata only (no value is ever returned by this API); output discarded
+        return ["az", "keyvault", "secret", "list-versions", "--vault-name", ctx.fill(probe["vault"]), "--name", probe["secret"],
+                "--maxresults", "1", "--output", "none"]
     raise ValueError(f"unknown probe kind {kind}")
 
 
+ISOLATED_JOB_SUFFIX = "-cdd096-probe-job"
+
+
+def isolated_job_safe(job: dict, ctx: Context) -> list[str]:
+    """The disposable probe job may be started or modified only if starting it cannot
+    touch anything: exact reserved name, manual trigger, no identity, no secrets, no
+    registry credentials, no secret-backed environment variables, no volumes."""
+    props = job.get("properties") or {}
+    config, template = props.get("configuration") or {}, props.get("template") or {}
+    identity = job.get("identity") or {}
+    reasons = []
+    if job.get("name") != f"noetva-{ctx.environment}-eus2{ISOLATED_JOB_SUFFIX}":
+        reasons.append("not the reserved disposable probe job")
+    if (config.get("triggerType") or "") != "Manual":
+        reasons.append("trigger is not Manual")
+    if identity.get("userAssignedIdentities") or (identity.get("type") or "None") != "None":
+        reasons.append("an identity is attached")
+    if config.get("secrets"):
+        reasons.append("secrets are configured")
+    if config.get("registries"):
+        reasons.append("registry credentials are configured")
+    if template.get("volumes"):
+        reasons.append("volumes are configured")
+    if any(e.get("secretRef") for c in (template.get("containers") or []) + (template.get("initContainers") or []) for e in (c.get("env") or [])):
+        reasons.append("an environment variable references a secret")
+    return reasons
+
+
+def _precheck_absent(probe: dict, ctx: Context, matrix: dict, runner: Runner) -> str | None:
+    """None when the reserved target is proven absent (404) or unreadable (403) by this
+    identity; otherwise the reason NOT to send the request."""
+    if "cdd096" not in probe["path"]:
+        return "PRECONDITION_NOT_RESERVED"
+    target = re.sub(r"/(start|listSecrets|listCredentials)$", "", probe["path"])
+    rc, _, err = runner(["az", "rest", "--method", "get", "--output", "none", "--url",
+                         f"https://management.azure.com{ctx.fill(target)}?api-version={matrix['apiVersions'][probe['api']]}"])
+    outcome = classify(rc, err)
+    if outcome in (NOT_FOUND, DENIED):
+        return None
+    return "PRECONDITION_TARGET_EXISTS" if outcome == ALLOWED else f"PRECONDITION_{outcome}"
+
+
 def run_probes(matrix: dict, ctx: Context, runner: Runner, *, isolated: bool = False) -> list[dict]:
-    results = []
+    results: list[dict] = []
+    iso_reasons: list[str] | None = None
     for probe in matrix["probes"]:
         if ctx.environment not in probe.get("envs", ["dev", "demo"]):
             continue
-        if probe.get("requiresIsolated") and not isolated:
-            results.append({"id": probe["id"], "expect": probe["expect"], "outcome": "NOT_RUN_NO_ISOLATED_JOB", "pass": None})
-            continue
-        if probe.get("onlyIfAbsent"):
-            rc, _, err = runner(["az", "rest", "--method", "get", "--output", "none", "--url",
-                                 f"https://management.azure.com{ctx.fill(probe['path'])}?api-version={matrix['apiVersions'][probe['api']]}"])
-            if classify(rc, err) != NOT_FOUND:
-                results.append({"id": probe["id"], "expect": probe["expect"], "outcome": "SKIPPED_PRESENT", "pass": None})
+        base = {"id": probe["id"], "expect": probe["expect"]}
+        if probe.get("requiresIsolated"):
+            if not isolated:
+                results.append({**base, "outcome": "NOT_RUN_NO_ISOLATED_JOB", "pass": None})
+                continue
+            if iso_reasons is None:
+                rc, out, err = runner(["az", "containerapp", "job", "show", "--resource-group", f"rg-noetva-{ctx.environment}",
+                                       "--name", f"noetva-{ctx.environment}-eus2{ISOLATED_JOB_SUFFIX}", "--output", "json"])
+                try:
+                    iso_reasons = isolated_job_safe(json.loads(out), ctx) if rc == 0 else [f"probe job unreadable ({classify(rc, err)})"]
+                except ValueError:
+                    iso_reasons = ["probe job definition unparseable"]
+            if iso_reasons:
+                results.append({**base, "outcome": "PRECONDITION_UNSAFE_PROBE_JOB", "pass": False, "detail": "; ".join(iso_reasons)})
+                continue
+        if probe.get("target") == "absent":
+            refusal = _precheck_absent(probe, ctx, matrix, runner)
+            if refusal:
+                results.append({**base, "outcome": refusal, "pass": False})
                 continue
         rc, _, err = runner(probe_argv(probe, ctx, matrix))
         outcome = classify(rc, err)
-        results.append({"id": probe["id"], "expect": probe["expect"], "outcome": outcome, "pass": satisfies(probe["expect"], outcome),
-                        "missingActions": missing_actions(err) if outcome == DENIED and probe["expect"] != "denied" else []})
+        result = {**base, "outcome": outcome, "pass": satisfies(probe["expect"], outcome),
+                  "missingActions": missing_actions(err) if outcome == DENIED and probe["expect"] != "denied" else []}
+        if result["pass"] is None and probe.get("deferredTo"):
+            result["deferredTo"] = probe["deferredTo"]
+        if probe.get("requiresIsolated") and outcome == ALLOWED:
+            result["action"] = "DELETE the disposable probe job now (a protected capability was granted)"
+        results.append(result)
     return results
 
 
@@ -246,14 +397,37 @@ def evaluate_oidc(foreign_login_outcomes: dict[str, str]) -> list[dict]:
              "pass": None if outcome == "skipped" else outcome == "failure"} for name, outcome in sorted(foreign_login_outcomes.items())]
 
 
-def summarize(results: list[dict]) -> tuple[bool, list[str]]:
-    lines, ok = [], True
+PASS, INCOMPLETE, FAIL = "PASS", "INCOMPLETE", "FAIL"
+
+
+def summarize(results: list[dict]) -> tuple[str, list[str]]:
+    """FAIL on any contradiction; INCOMPLETE when nothing contradicts but some proof is
+    deferred or was not run (never reported as PASS); PASS only when everything is proven."""
+    lines = []
     for r in results:
-        verdict = "SKIP" if r["pass"] is None else ("PASS" if r["pass"] else "FAIL")
-        ok = ok and r["pass"] is not False
+        verdict = "DEFER" if r["pass"] is None else ("PASS" if r["pass"] else "FAIL")
         extra = f" needs {','.join(r['missingActions'])}" if r.get("missingActions") else ""
-        lines.append(f"{verdict:4} {r['id']:<36} expect={r['expect']:<24} outcome={r['outcome']}{extra}")
-    return ok and bool(results), lines
+        extra += f" -> {r['deferredTo']}" if r.get("deferredTo") else ""
+        extra += f" [{r['detail']}]" if r.get("detail") else ""
+        extra += f" ACTION: {r['action']}" if r.get("action") else ""
+        lines.append(f"{verdict:5} {r['id']:<36} expect={r['expect']:<24} outcome={r['outcome']}{extra}")
+    if not results or any(r["pass"] is False for r in results):
+        return FAIL, lines
+    return (INCOMPLETE if any(r["pass"] is None for r in results) else PASS), lines
+
+
+def verify_principal(runner: Runner, expected_client_id: str) -> str | None:
+    """Fail closed unless the ACTIVE az principal is the expected CI/CD service principal
+    (a foreign login that unexpectedly succeeded must never be the probing identity).
+    Returns the subscription id, or None. Nothing is printed."""
+    rc, out, _ = runner(["az", "account", "show", "--query", "{id:id, user:user.name, type:user.type}", "--output", "json"])
+    try:
+        acct = json.loads(out) if rc == 0 else {}
+    except ValueError:
+        return None
+    if not expected_client_id or acct.get("type") != "servicePrincipal" or (acct.get("user") or "").lower() != expected_client_id.lower():
+        return None
+    return acct.get("id") or None
 
 
 def main(argv: list[str] | None = None, runner: Runner = subprocess_runner, http: Http = urllib_http) -> int:
@@ -267,6 +441,8 @@ def main(argv: list[str] | None = None, runner: Runner = subprocess_runner, http
     run.add_argument("--same-image-confirm", default="", help="PROBE-SAME-IMAGE-<env> enables P7")
     run.add_argument("--isolated-probe-job", action="store_true",
                      help="the operator created the disposable <prefix>-cdd096-probe-job (and, for N4i, granted R-JOB on it)")
+    run.add_argument("--expected-client-id-env", default="NOETVA_PROBE_EXPECTED_CLIENT_ID",
+                     help="environment variable holding the CI/CD client id (never printed)")
     asg = sub.add_parser("assignments")
     asg.add_argument("--environment", choices=["dev", "demo"], required=True)
     asg.add_argument("--matrix", default=str(Path(__file__).with_name("cicd_permission_matrix.json")))
@@ -278,24 +454,31 @@ def main(argv: list[str] | None = None, runner: Runner = subprocess_runner, http
     a = ap.parse_args(argv)
     matrix = json.loads(Path(a.matrix).read_text())
     if a.cmd == "run":
-        rc, out, err = runner(["az", "account", "show", "--query", "id", "--output", "tsv"])
-        if rc != 0 or not out.strip():
-            print("FAIL cannot determine the subscription; nothing was probed")
+        if a.same_image_confirm and a.same_image_confirm != f"PROBE-SAME-IMAGE-{a.environment}":
+            print("FAIL same-image probe requires confirm=PROBE-SAME-IMAGE-<environment>; nothing was probed")
             return 1
-        ctx = Context(a.environment, out.strip(), a.storage_account)
+        subscription = verify_principal(runner, os.environ.get(a.expected_client_id_env, ""))
+        if not subscription:
+            print("FAIL the active Azure principal is not the expected CI/CD identity (or is unreadable); nothing was probed")
+            return 1
+        ctx = Context(a.environment, subscription, a.storage_account)
         results = run_probes(matrix, ctx, runner, isolated=a.isolated_probe_job)
         results.append(registry_push_probe(ctx, runner, http))
         if a.same_image_confirm:
-            if a.same_image_confirm != f"PROBE-SAME-IMAGE-{a.environment}":
-                print("FAIL same-image probe requires confirm=PROBE-SAME-IMAGE-<environment>")
-                return 1
             results += same_image_probe(ctx, runner)
+        else:
+            results.append({"id": "P7-same-image", "expect": "allowed", "outcome": "NOT_RUN", "pass": None,
+                            "deferredTo": "confirm=PROBE-SAME-IMAGE-<env> (positive write proof) or P8"})
         results += evaluate_oidc(dict(item.split("=", 1) for item in a.foreign_login))
-        ok, lines = summarize(results)
+        verdict, lines = summarize(results)
+        print("\n".join(lines))
+        print("VERDICT", verdict)
+        return {PASS: 0, INCOMPLETE: 2}.get(verdict, 1)
     elif a.cmd == "assignments":
         findings = evaluate_assignments(json.loads(a.assignments_json), environment=a.environment,
-                                        forbidden=matrix["forbiddenRoles"], allowed=matrix["allowedRoles"])
-        ok, lines = not findings, findings or ["PASS no forbidden, unexpected, cross-environment or over-scoped assignment"]
+                                        forbidden=matrix["forbiddenRoles"], allowed=matrix["allowedRoles"],
+                                        expected=matrix["expectedAssignments"])
+        ok, lines = not findings, findings or ["PASS exactly the declared assignments; no forbidden, cross-environment or over-scoped grant"]
     else:
         listings, lines = json.loads(a.listings_json), []
         for key, spec in matrix["permissions"].items():
