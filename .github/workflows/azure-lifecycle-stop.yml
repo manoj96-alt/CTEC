@@ -8,6 +8,12 @@ name: Stop Noetva Environment
 # (db-verify, no other sessions) after the apps stop and BEFORE PostgreSQL
 # stops (L-10, s.13.9).
 #
+# F9 trusted fingerprint: only a VERIFIED data chain (READY/IN_USE, or a
+# FAILED_* after a Start whose data equalled the trusted fingerprint) records a
+# new fingerprint. An unverified chain stops without fingerprinting; an
+# unresolved integrity failure gets a cost-safe shutdown only (apps and
+# PostgreSQL stopped, FAILED_* state and all evidence preserved).
+#
 # F4 governed recovery: a Stop interrupted in DRAIN_REQUESTED/STOPPING_* is
 # resumed ONLY with recover_interrupted=true and confirm=RECOVER-STOP-<env>,
 # and only when the state/ownership journal is consistent, no mutation is
@@ -90,19 +96,22 @@ jobs:
           fi
 
       - name: STOPPING_APPLICATION -- stop frontend and backend (app-level stop, idempotent)
+        if: env.NOETVA_STOP_MODE != 'INTEGRITY_SHUTDOWN'
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
           lifecycle_stop_apps "$ENV_NAME" "$RG"
 
       - name: Azure login (verification executor -- may start ONLY the db-verify job)
+        if: env.NOETVA_STOP_MODE == 'CHECKPOINT'
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.NOETVA_VERIFY_EXEC_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: STOPPING_VERIFYING_DATA -- read-only fingerprint with no other sessions
+      - name: STOPPING_VERIFYING_DATA -- checkpoint fingerprint (verified data chains only) with no other sessions
+        if: env.NOETVA_STOP_MODE == 'CHECKPOINT'
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
@@ -113,6 +122,7 @@ jobs:
           echo "::notice::db-verify PASS, fingerprint prefix $(lc_json "$evidence" "d['contentFingerprint'][:8]")"
 
       - name: Azure login (environment lifecycle identity)
+        if: env.NOETVA_STOP_MODE == 'CHECKPOINT'
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
@@ -120,11 +130,13 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: STOPPING_DATABASE -> DORMANT (only after PostgreSQL is observed Stopped)
+        if: env.NOETVA_STOP_MODE != 'INTEGRITY_SHUTDOWN'
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
           lifecycle_stop_database "$ENV_NAME" "$RG" "$RUNNER_TEMP/verify-evidence.json"
-          echo "::notice::DORMANT; content fingerprint recorded."
+          if [ "$NOETVA_STOP_MODE" = "CHECKPOINT" ]; then echo "::notice::DORMANT; new trusted fingerprint recorded."
+          else echo "::notice::DORMANT; the Start never verified its data, so the last trusted fingerprint is kept unchanged."; fi
 
       - name: On failure -- record FAILED_STOP if still owned; never force-release a pending intent
         if: failure()

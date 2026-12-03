@@ -167,15 +167,17 @@ jobs:
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
           export NOETVA_LAST_EXECUTION_FILE="$RUNNER_TEMP/execution"; : > "$NOETVA_LAST_EXECUTION_FILE"
-          prior=$(containerapp_job_image "$RG" "$JOB")
           if [ "$OWNED" = "true" ]; then
             lifecycle_export NOETVA_OPERATION_KIND DEPLOY
             ownership_continue "$ENV_NAME" "$OP_ID"
-            MUT_EXPECTED="$BACKEND_DIGEST" MUT_PRIOR="$prior" \
-              mutate_with_ownership "$ENV_NAME" job_update "$JOB" containerapp_job_update_wait "$RG" "$JOB" "$BACKEND_DIGEST" || exit 1
+            # F3: the intent records the complete contract (image + template digest).
+            IFS=$'\t' read -r expected prior sha < <(update_contract_pair "$(containerapp_job_contract "$RG" "$JOB")" "$BACKEND_DIGEST")
+            MUT_EXPECTED="$expected" MUT_PRIOR="$prior" \
+              mutate_with_ownership "$ENV_NAME" job_update "$JOB" containerapp_job_update_wait "$RG" "$JOB" "$BACKEND_DIGEST" "$sha" || exit 1
             mutate_with_ownership "$ENV_NAME" migration_job_start "$JOB" containerapp_job_start_wait "$RG" "$JOB" 900 || exit 1
           else
-            containerapp_job_update_wait "$RG" "$JOB" "$BACKEND_DIGEST" || exit 1
+            # staging/prod: outside lifecycle authority; unchanged CDD-087 direct path (+ I1 execution tracking)
+            az containerapp job update -g "$RG" -n "$JOB" --image "$BACKEND_DIGEST" --output none || exit 1
             containerapp_job_start_wait "$RG" "$JOB" 900 || exit 1
           fi
           name=$(cat "$RUNNER_TEMP/execution")
@@ -216,11 +218,12 @@ jobs:
           for pair in "backend:$BACKEND_DIGEST" "frontend:$FRONTEND_DIGEST"; do
             app="noetva-${ENV_NAME}-eus2-${pair%%:*}"; image="${pair#*:}"
             if [ "$OWNED" = "true" ]; then
-              prior=$(containerapp_image "$RG" "$app")
-              MUT_EXPECTED="$image" MUT_PRIOR="$prior" \
-                mutate_with_ownership "$ENV_NAME" app_update "$app" containerapp_update_wait "$RG" "$app" "$image" || exit 1
+              IFS=$'\t' read -r expected prior sha < <(update_contract_pair "$(containerapp_contract "$RG" "$app")" "$image")
+              MUT_EXPECTED="$expected" MUT_PRIOR="$prior" \
+                mutate_with_ownership "$ENV_NAME" app_update "$app" containerapp_update_wait "$RG" "$app" "$image" "$sha" || exit 1
             else
-              containerapp_update_wait "$RG" "$app" "$image" || exit 1
+              # staging/prod: outside lifecycle authority; unchanged CDD-087 direct path
+              az containerapp update -g "$RG" -n "$app" --image "$image" --output none || exit 1
             fi
           done
 

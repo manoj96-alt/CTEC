@@ -338,25 +338,40 @@ containerapp_stop_wait() {
   _wait_for_state containerapp_running_status Stopped 600 "$rg" "$app"
 }
 
-containerapp_image() { az containerapp show --resource-group "$1" --name "$2" --query "properties.template.containers[0].image" --output tsv; }
-containerapp_job_image() { az containerapp job show --resource-group "$1" --name "$2" --query "properties.template.containers[0].image" --output tsv; }
+# F3: the authorized update contract is {image, templateSha256 of the rest of
+# the template}; see `lifecycle_cli.py contract-digest`.
+containerapp_contract() { local j; j=$(az containerapp show --resource-group "$1" --name "$2" --output json) && lc_cli contract-digest --resource-json "$j"; }
+containerapp_job_contract() { local j; j=$(az containerapp job show --resource-group "$1" --name "$2" --output json) && lc_cli contract-digest --resource-json "$j"; }
 
-# Update an app / job image; success only when the read-back image equals the
-# requested one AND provisioning has terminally Succeeded (F3).
-containerapp_update_wait() {  # <rg> <app> <image>
-  local rg="$1" app="$2" image="$3" got
-  az containerapp update --resource-group "$rg" --name "$app" --image "$image" --output none || return 2
-  got=$(az containerapp show --resource-group "$rg" --name "$app" \
-    --query "[properties.template.containers[0].image, properties.provisioningState] | join(' ', @)" --output tsv 2>/dev/null) || return 2
-  [ "$got" = "$image Succeeded" ] || return 2
+_contract_applied() {  # <contract-json> <image> <template-sha256>
+  python3 -I -c 'import json,sys
+d=json.loads(sys.argv[1])
+raise SystemExit(0 if (d.get("image"), d.get("templateSha256"), d.get("provisioningState")) == (sys.argv[2], sys.argv[3], "Succeeded") else 1)' "$1" "$2" "$3" 2>/dev/null
 }
 
-containerapp_job_update_wait() {  # <rg> <job> <image>
-  local rg="$1" job="$2" image="$3" got
+# Update an app / job image under the recorded contract; success only when the
+# read-back shows the requested image, a terminally Succeeded provisioning
+# state AND an otherwise unchanged template (F1/F3).
+containerapp_update_wait() {  # <rg> <app> <image> <template-sha256>
+  local rg="$1" app="$2" image="$3" sha="$4" got
+  az containerapp update --resource-group "$rg" --name "$app" --image "$image" --output none || return 2
+  got=$(containerapp_contract "$rg" "$app" 2>/dev/null) || return 2
+  _contract_applied "$got" "$image" "$sha" || return 2
+}
+
+containerapp_job_update_wait() {  # <rg> <job> <image> <template-sha256>
+  local rg="$1" job="$2" image="$3" sha="$4" got
   az containerapp job update --resource-group "$rg" --name "$job" --image "$image" --output none || return 2
-  got=$(az containerapp job show --resource-group "$rg" --name "$job" \
-    --query "[properties.template.containers[0].image, properties.provisioningState] | join(' ', @)" --output tsv 2>/dev/null) || return 2
-  [ "$got" = "$image Succeeded" ] || return 2
+  got=$(containerapp_job_contract "$rg" "$job" 2>/dev/null) || return 2
+  _contract_applied "$got" "$image" "$sha" || return 2
+}
+
+# Prints "<expected-json>\t<prior-json>\t<template-sha256>" for an image
+# update, from the current contract (the MUT_EXPECTED / MUT_PRIOR pair).
+update_contract_pair() {  # <contract-json> <new-image>
+  python3 -I -c 'import json,sys
+c=json.loads(sys.argv[1]); t=c["templateSha256"]
+print(json.dumps({"image": sys.argv[2], "templateSha256": t}) + "\t" + json.dumps({"image": c["image"], "templateSha256": t}) + "\t" + t)' "$1" "$2"
 }
 
 # Start a (non-verify) job with NO override; record its execution name on the
@@ -457,6 +472,29 @@ verify_job_run() {
   done
 }
 
+# ---- F9: persisted Start verification --------------------------------------------
+
+# Records THIS operation's verification in one ETag-conditional write: PASS
+# marks the data chain verified; a mismatch records FAILED_START with the
+# observed evidence and leaves the trusted fingerprint untouched. Returns 0
+# only on PASS.
+lifecycle_record_start_verification() {  # <env> <evidence-json>
+  local env="$1" evidence="$2" row ownrow result
+  row=$(lifecycle_row_read "$env" state) || return 1
+  ownrow=$(lifecycle_row_read "$env" ownership) || return 1
+  if ! result=$(lc_cli record-start-verification --environment "$env" --current-row-json "$row" --ownership-row-json "$ownrow" \
+      --evidence-json "$evidence" --verify-image "$NOETVA_VERIFY_IMAGE" --actor "${NOETVA_LIFECYCLE_ACTOR:-unknown}" \
+      --operation-id "$NOETVA_OPERATION_ID" --fencing-token "$NOETVA_FENCING_TOKEN" --workflow-run-id "${GITHUB_RUN_ID:-local}"); then
+    echo "::error::start verification refused: $(lc_json "$result" "d.get('error')")" >&2
+    return 1
+  fi
+  _write_cli_result "$env" state "$row" "$result" || return 1
+  if [ "$(lc_json "$result" "d['verdict']")" != "PASS" ]; then
+    echo "::error::$(lc_json "$result" "d['verdict']"): FAILED_START recorded; the trusted fingerprint is preserved and this failure stays unresolved until a separately authorized governed reconciliation (guide Part 39a)" >&2
+    return 1
+  fi
+}
+
 # ---- reconciliation (F2/F3): kind-specific observations, never re-issued ------
 
 _reconcile_observe() {  # <rg> <kind> <target>; prints a JSON observation or null
@@ -464,8 +502,8 @@ _reconcile_observe() {  # <rg> <kind> <target>; prints a JSON observation or nul
   case "$kind" in
     pg_start|pg_stop) v=$(postgres_state "$rg" "$target" 2>/dev/null) && jq -cn --arg v "$v" '{state:$v}' || echo null ;;
     app_start|app_stop) v=$(containerapp_running_status "$rg" "$target" 2>/dev/null) && jq -cn --arg v "$v" '{runningStatus:$v}' || echo null ;;
-    app_update) az containerapp show -g "$rg" -n "$target" --query "{image: properties.template.containers[0].image, provisioningState: properties.provisioningState}" -o json 2>/dev/null | jq -c . || echo null ;;
-    job_update) az containerapp job show -g "$rg" -n "$target" --query "{image: properties.template.containers[0].image, provisioningState: properties.provisioningState}" -o json 2>/dev/null | jq -c . || echo null ;;
+    app_update) containerapp_contract "$rg" "$target" 2>/dev/null || echo null ;;
+    job_update) containerapp_job_contract "$rg" "$target" 2>/dev/null || echo null ;;
     verify_job_start|migration_job_start|golden_restore_start)
       az containerapp job execution list -g "$rg" -n "$target" --query "[].{name:name, status:properties.status, startTime:properties.startTime}" -o json 2>/dev/null \
         | jq -c '{executions: .}' || echo null ;;
@@ -520,17 +558,38 @@ print(json.dumps({"nt": sum(1 for s in by.values() if not s & {"Succeeded","Fail
 
 # ---- Stop sequence (callable steps; used by azure-lifecycle-stop.yml) -----------
 
+lifecycle_stop_mode() { lc_cli stop-mode --environment "$1" --current-row-json "$(lifecycle_row_read "$1" state)" | jq -r .mode; }
+
 lifecycle_stop_begin() {  # <env> <rg>  -- normal Stop from READY/IN_USE/FAILED_*
-  local env="$1" rg="$2" state row
+  local env="$1" rg="$2" state row mode
   state=$(lifecycle_state_of "$env") || return 1
   case "$state" in READY|IN_USE|FAILED_START|FAILED_STOP) ;; *) echo "::error::cannot stop from $state" >&2; return 1 ;; esac
   row=$(lifecycle_row_read "$env" state) || return 1
   lc_cli evaluate-stop --environment "$env" --current-row-json "$row" \
     --migration-executions-json "$(migration_executions_json "$rg" "noetva-${env}-eus2-migrate")" \
     --deploy-runs-json "$(deploy_runs_json)" >/dev/null || { echo "::error::stop preconditions refused" >&2; return 1; }
+  mode=$(lifecycle_stop_mode "$env") || return 1
+  lifecycle_export NOETVA_STOP_MODE "$mode"
   ownership_acquire "$env" STOP || return 1
+  if [ "$mode" = "INTEGRITY_SHUTDOWN" ]; then
+    lifecycle_stop_integrity_shutdown "$env" "$rg"
+    return
+  fi
   lifecycle_transition "$env" DRAIN_REQUESTED || return 1
+  # Only a verified data chain is re-fingerprinted; PostgreSQL is never
+  # restarted merely to (re-)establish a trusted fingerprint (F9).
+  [ "$mode" = "CHECKPOINT" ] || return 0
   _stop_database_online "$env" "$rg"
+}
+
+# F9: an unresolved integrity failure never enters the Stop state machine (no
+# DORMANT, no fingerprint). Apps and PostgreSQL are stopped (cost-safe); the
+# FAILED_* state, the trusted fingerprint and the mismatch evidence remain.
+lifecycle_stop_integrity_shutdown() {  # <env> <rg>
+  lifecycle_contain "$1" "$2" || return 1
+  lifecycle_metadata "$1" --pg-restopped --pg-monitor-state "" || return 1
+  ownership_release "$1" || return 1
+  echo "::warning::integrity failure unresolved: apps and PostgreSQL stopped; state, trusted fingerprint and evidence preserved (guide Part 39a)"
 }
 
 # The DORMANT fingerprint must come from the live database. If PostgreSQL is
@@ -570,6 +629,8 @@ lifecycle_stop_recover_begin() {  # <env> <rg>
   ownership_acquire "$env" STOP || return 1
   lifecycle_fail_current_operation "$env" "interrupted Stop taken over for governed recovery" || return 1
   lifecycle_transition "$env" DRAIN_REQUESTED || return 1
+  lifecycle_export NOETVA_STOP_MODE "$(lifecycle_stop_mode "$env")"
+  [ "$NOETVA_STOP_MODE" = "CHECKPOINT" ] || return 0
   _stop_database_online "$env" "$rg"
 }
 
@@ -584,9 +645,14 @@ lifecycle_stop_apps() {  # <env> <rg>  -- idempotent: already-Stopped apps are n
   lifecycle_transition "$env" STOPPING_VERIFYING_DATA
 }
 
-lifecycle_stop_database() {  # <env> <rg> <verify-evidence-file>
-  local env="$1" rg="$2" evidence="$3" server="noetva-${1}-eus2-pg"
-  local -a stopped_at=()
+lifecycle_stop_database() {  # <env> <rg> [verify-evidence-file, CHECKPOINT mode only]
+  local env="$1" rg="$2" evidence="${3:-}" server="noetva-${1}-eus2-pg" mode
+  local -a stopped_at=() fingerprint=()
+  mode=$(lifecycle_stop_mode "$env") || return 1
+  if [ "$mode" = "CHECKPOINT" ]; then
+    [ -s "$evidence" ] || { echo "::error::a verified data chain requires its Stop checkpoint evidence" >&2; return 1; }
+    fingerprint=(--fingerprint-evidence-json "$(cat "$evidence")" --verify-image "$NOETVA_VERIFY_IMAGE")
+  fi
   lifecycle_transition "$env" STOPPING_DATABASE || return 1
   if [ "$(postgres_state "$rg" "$server" 2>/dev/null || echo UNREADABLE)" != "Stopped" ]; then
     mutate_with_ownership "$env" pg_stop "$server" postgres_stop_wait "$rg" "$server" || return 1
@@ -594,8 +660,8 @@ lifecycle_stop_database() {  # <env> <rg> <verify-evidence-file>
   fi
   # When PostgreSQL was already stopped (recovery), its stop time is unknown:
   # none is recorded and the auto-restart risk is treated pessimistically.
-  lifecycle_transition "$env" DORMANT ${stopped_at[@]+"${stopped_at[@]}"} \
-    --fingerprint-evidence-json "$(cat "$evidence")" --verify-image "$NOETVA_VERIFY_IMAGE" || return 1
+  # NO_CHECKPOINT keeps the last trusted fingerprint unchanged (F9).
+  lifecycle_transition "$env" DORMANT ${stopped_at[@]+"${stopped_at[@]}"} ${fingerprint[@]+"${fingerprint[@]}"} || return 1
   ownership_release "$env"
 }
 

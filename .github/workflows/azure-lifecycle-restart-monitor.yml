@@ -87,6 +87,15 @@ jobs:
           abandoned=$(lc_cli abandoned-action --environment "$ENV_NAME" --current-row-json "$row" --ownership-row-json "$ownrow" | jq -r .action)
           case "$abandoned" in
             NONE) ;;
+            RELEASE_AND_MONITOR)
+              # The operation reached DORMANT and only its release was lost:
+              # release it (run proven completed, no intent, no resource change)
+              # so the auto-restart protection below keeps working (F5).
+              if ! lifecycle_release_abandoned "$ENV_NAME"; then
+                heartbeat_post REFUSED "$pg" "$state" "$condition" || true
+                echo "::error::abandoned ownership on DORMANT $ENV_NAME could not be released (its run is not proven completed)"; exit 1
+              fi
+              held=False ;;
             CONTAIN)
               if ! ownership_acquire "$ENV_NAME" CONTAINMENT; then
                 heartbeat_post REFUSED "$pg" "$state" "$condition" || true

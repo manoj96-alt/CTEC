@@ -59,4 +59,5 @@ jobs:
           next DB auto-restart risk: $(field dbAutoRestartRiskAt)
           monitor classification:    $(field pgMonitorState) at $(field pgMonitorObservedAt)
           fingerprint recorded:      $([ "$(field contentFingerprint)" = "-" ] && echo no || echo yes) (at $(field fingerprintAt), origin $(field baselineOrigin))
+          integrity failure:         $(field integrityFailureVerdict) (since $(field integrityFailureAt); start operation $(field integrityFailureOperationId)) -- see guide Part 39a
           EOF

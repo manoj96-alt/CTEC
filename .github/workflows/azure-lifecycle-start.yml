@@ -4,7 +4,10 @@ name: Start Noetva Environment
 # READY is declared only by azure-lifecycle-attest.yml after a human
 # operator attests an authenticated browser session (H-3), and only if this
 # run recorded accepted db-verify evidence whose content fingerprint EQUALS
-# the fingerprint recorded at the last Stop/Baseline (F-02, no waiver).
+# the fingerprint recorded at the last Stop/Baseline (F-02, no waiver). A
+# mismatch is persisted as an unresolved integrity failure (F9): the trusted
+# fingerprint is kept, Start/Baseline/READY are refused, and only a separately
+# authorized governed reconciliation can resolve it.
 # Never runs migrations, seeders, bootstrap or golden restore.
 on:
   workflow_dispatch:
@@ -76,10 +79,10 @@ jobs:
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
           evidence=$(verify_job_run "$ENV_NAME" "$RG")
-          row=$(lifecycle_row_read "$ENV_NAME" state)
-          lc_cli compare-fingerprint --environment "$ENV_NAME" --current-row-json "$row" --evidence-json "$evidence" \
-            --verify-image "$NOETVA_VERIFY_IMAGE" >/dev/null \
-            || { echo "::error::data fingerprint check failed (mismatch, no baseline, or governed reconciliation required)"; exit 1; }
+          # F9: persisted in one conditional write. A mismatch records FAILED_START
+          # with its evidence and preserves the trusted fingerprint.
+          lifecycle_record_start_verification "$ENV_NAME" "$evidence" \
+            || { echo "::error::data verification did not equal the trusted fingerprint (or no baseline exists)"; exit 1; }
           echo "NOETVA_VERIFY_EXECUTION=$(lc_json "$evidence" "d['executionName']")" >> "$GITHUB_ENV"
           echo "::notice::content fingerprint equals the recorded value"
 

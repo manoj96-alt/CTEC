@@ -115,7 +115,7 @@ jobs:
           source infra/azure/lifecycle/az_lifecycle_ops.sh
           [ "$CONFIRM" = "BASELINE-${ENV_NAME}" ] || { echo "::error::confirm must be BASELINE-${ENV_NAME}"; exit 1; }
           row=$(lifecycle_row_read "$ENV_NAME" state)
-          lc_cli baseline-allowed --environment "$ENV_NAME" --current-row-json "$row" >/dev/null || { echo "::error::BASELINE only from DORMANT without a recorded fingerprint"; exit 1; }
+          lc_cli baseline-allowed --environment "$ENV_NAME" --current-row-json "$row" >/dev/null || { echo "::error::BASELINE only from DORMANT or FAILED_BASELINE without a trusted fingerprint or integrity failure"; exit 1; }
           facts=$(cat "$RUNNER_TEMP/facts.json")
           [ "$(lc_json "$facts" "d['frontendRunningStatus']=='Stopped' and d['backendRunningStatus']=='Stopped' and d['jobExecutionsNonTerminal']==0")" = "True" ] \
             || { echo "::error::apps must be Stopped and no job may be running before a baseline"; exit 1; }
