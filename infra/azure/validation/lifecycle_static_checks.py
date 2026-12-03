@@ -28,6 +28,7 @@ MODULES = INFRA / "modules"
 LIFECYCLE = INFRA / "lifecycle"
 ENVIRONMENTS = INFRA / "environments"
 DBVERIFY = INFRA / "db-verify"
+GUIDE = REPO / "docs" / "deployment" / "azure" / "NOETVA-AZURE-ZERO-TO-DEPLOYMENT-GUIDE.md"
 
 results: list[tuple[str, bool, str]] = []
 
@@ -136,7 +137,7 @@ def check_triggers():
 
 # ---- V1-S2: mutations only via mutate_with_ownership ---------------------------------
 
-MUTATION = re.compile(r"\baz\s+(postgres\s+flexible-server\s+(start|stop|update|delete|restart)|containerapp\s+(job\s+)?(start|stop|update|delete|create|revision\s+(activate|deactivate))|deployment\s+(group|sub)\s+create|storage\s+entity\s+(delete))\b")
+MUTATION = re.compile(r"\baz\s+(postgres\s+flexible-server\s+(start|stop|update|delete|restart)|containerapp\s+(job\s+)?(start|stop|update|delete|create|revision\s+(activate|deactivate))|deployment\s+(group|sub)\s+create|storage\s+entity\s+(delete)|rest\s+--method\s+(post|put|patch|delete)\s+--url\s+\S?https://management\.azure\.com)")
 
 
 def _functions_with_mutations(src: str) -> tuple[set[str], list[str]]:
@@ -166,13 +167,71 @@ def _functions_with_mutations(src: str) -> tuple[set[str], list[str]]:
     return found, stray
 
 
+def _strip_unowned_deploy_branches(block: str) -> str:
+    """Drop the `else` arm of `if [ "$OWNED" = "true" ]` (staging/prod, which
+    are outside the lifecycle and keep CDD-087's direct deploy path)."""
+    out, skipping, guarded = [], False, False
+    for line in block.splitlines():
+        t = line.strip()
+        if t.startswith('if [ "$OWNED" = "true" ]'):
+            guarded = True
+        elif guarded and t == "else":
+            skipping = True
+            continue
+        elif guarded and t == "fi":
+            skipping = guarded = False
+        if not skipping:
+            out.append(line)
+    return "\n".join(out)
+
+
+def check_mutation_failure_is_unknown():
+    """F1/F5/F6/F7 rules. F1: no az mutation failure may map to an ordinary
+    failure code; mutate_with_ownership records an outcome ONLY for rc=0."""
+    ops = read(OPS)
+    lines = ops.splitlines()
+    bad = []
+    for i, line in enumerate(lines):
+        if line.strip().startswith("#") or not MUTATION.search(line):
+            continue
+        stmt = line
+        j = i
+        while stmt.rstrip().endswith("\\") and j + 1 < len(lines):
+            j += 1
+            stmt = stmt.rstrip()[:-1] + " " + lines[j].strip()
+        if not re.search(r"\|\|\s*return 2\s*$", stmt.rstrip()):
+            bad.append(line.strip()[:90])
+    check("[STATIC] F1-every-az-mutation-failure-is-outcome-unknown", not bad, "; ".join(bad) or "every az mutation maps failure to rc=2")
+    body = ops[ops.index("mutate_with_ownership() {"):ops.index("mutation_record_detail() {")]
+    check("[STATIC] F1-outcome-recorded-only-for-observed-success", 'if [ "$rc" -eq 0 ]' in body and "-le 1" not in body and '"$rc" -eq 1' not in body,
+          "outcome only on rc=0; every other rc -> OUTCOME_UNKNOWN")
+    vj = ops[ops.index("_verify_job_start_wait() {"):ops.index("verify_job_run() {")]
+    check("[STATIC] F7-verify-start-carries-recorded-correlation-id", "x-ms-correlation-request-id=$corr" in vj
+          and vj.index("mutation_record_detail --correlation") < vj.index("az rest"), "correlation recorded on the intent before the ARM start request")
+    run = ops[ops.index("verify_job_run() {"):ops.index("# ---- reconciliation")]
+    check("[STATIC] F7-acceptance-bound-to-execution-and-correlation",
+          all(k in run for k in ("--correlation-id", "--started-execution-name", "--activity-json", "--executor-principal-id")) and "--start-caller" not in run,
+          "verify-accept receives execution name, correlation ID, activity and executor")
+    monitor = "\n".join(_run_blocks(WORKFLOWS / "azure-lifecycle-restart-monitor.yml"))
+    gated = "abandoned-action" in monitor and "d['deadlinePassed']" not in monitor \
+        and re.search(r"CONTAIN\)\s*\n\s*if ! ownership_acquire \"\$ENV_NAME\" CONTAINMENT", monitor) is not None
+    check("[STATIC] F5-monitor-contains-only-on-CONTAIN", gated, "deadline containment gated by abandoned-action (never READY/IN_USE)")
+    m = re.search(r"\n# PART 45a[\s\S]*?(?=\n# PART )", read(GUIDE))
+    sec = m.group(0).lower() if m else ""
+    need = ("uninitialized", "adopt", "postgresql", "/health", "401", "cost", "golden", "retire", "never")
+    check("[STATIC] F6-guide-interim-manual-procedure-for-unadopted-environments", bool(sec) and all(k in sec for k in need),
+          "Part 45a: adoption gate, order, health/auth, cost, restrictions, retirement" if sec else "Part 45a missing")
+
+
 def check_mutation_confinement():
     ops = read(OPS)
     ops_funcs, ops_stray = _functions_with_mutations(ops)
-    allowed_ops = {"postgres_start_wait", "postgres_stop_wait", "containerapp_start_wait", "containerapp_stop_wait", "_verify_job_start_wait"}
+    allowed_ops = {"postgres_start_wait", "postgres_stop_wait", "containerapp_start_wait", "containerapp_stop_wait", "_verify_job_start_wait",
+                   "containerapp_update_wait", "containerapp_job_update_wait", "containerapp_job_start_wait"}
     check("[STATIC] V1-S2-ops-mutations-only-in-wait-functions", ops_funcs <= allowed_ops and not ops_stray,
           f"functions={sorted(ops_funcs)} stray={ops_stray}" if not (ops_funcs <= allowed_ops and not ops_stray) else f"mutations only in {sorted(ops_funcs)}")
-    corpus = ops + "\n".join(b for wf in AZURE_WORKFLOWS for b in _run_blocks(wf))
+    corpus = ops + "\n".join(_strip_unowned_deploy_branches(b) if wf.name == "azure-deploy.yml" else b
+                              for wf in AZURE_WORKFLOWS for b in _run_blocks(wf))
     invoked_outside = []
     for fn in ops_funcs:
         for line in corpus.splitlines():
@@ -198,11 +257,16 @@ def check_job_start_confinement():
     check("[STATIC] no-job-start-in-lifecycle-workflows", "job start" not in lifecycle_blocks,
           "start/stop/attest/reconcile/sweep/monitor never start any job directly (db-verify only via verify_job_run)")
     ops = _non_comment(read(OPS))
-    starts = [l.strip() for l in ops.splitlines() if "containerapp job start" in l]
-    only_verify = len(starts) == 1 and "_verify_job_start_wait" in ops.split(starts[0])[0].rsplit("()", 1)[0][-60:]
-    check("[STATIC] ops-starts-only-the-db-verify-job", only_verify, f"starts={starts}")
+    arm_starts = [ln.strip() for ln in ops.splitlines() if "az rest --method post --url \"https://management.azure.com" in ln]
+    only_verify = len(arm_starts) == 1 and "/start?" in arm_starts[0] and "_verify_job_start_wait" in ops.split(arm_starts[0])[0].rsplit("()", 1)[0][-60:]
+    check("[STATIC] ops-arm-start-only-in-the-db-verify-start", only_verify, f"starts={arm_starts}")
+    uses = [(wf.name, ln) for wf in AZURE_WORKFLOWS for b in _run_blocks(wf) for ln in b.splitlines() if "containerapp_job_start_wait" in ln]
+    callers = {n for n, _ in uses}
+    check("[STATIC] generic-job-start-only-in-deploy-and-golden-restore",
+          callers <= {"azure-deploy.yml", "azure-golden-demo-restore.yml"} and not any("verify" in ln.lower() for _, ln in uses), f"callers={sorted(callers)}")
     overrides = [f"{wf.name}" for wf in AZURE_WORKFLOWS for b in _run_blocks(wf) for l in b.splitlines()
                  if "job start" in l and re.search(r"--(image|command|args|env-vars|cpu|memory|yaml)\b", l)]
+    starts = [ln for ln in ops.splitlines() if "containerapp job start" in ln] + arm_starts
     overrides += ["az_lifecycle_ops.sh" for l in starts if re.search(r"--(image|command|args|env-vars|cpu|memory|yaml)\b", l)]
     check("[STATIC] no-job-start-overrides", not overrides, str(overrides) or "no start-time template override anywhere")
     forbidden = [wf.name for wf in AZURE_WORKFLOWS if re.search(r"db-bootstrap\b[\s\S]{0,40}job start|job start[\s\S]{0,80}db-bootstrap", read(wf))]
@@ -359,23 +423,43 @@ def check_db_verify_contract():
 # ---- V2: ETag-faithful fake az + real ops/CLI ---------------------------------------
 
 FAKE_AZ = r'''#!/usr/bin/env python3
-"""Fake az for the AZCO V2 suite. ETag-faithful to az CLI 2.84:
-an empty or '*' --if-match is an UNCONDITIONAL replace; a missing row is
-exit 3 + ResourceNotFound; a missing table is exit 3 + TableNotFound.
-Models table-scope RBAC via FAKE_ALLOWED_TABLES."""
+# Fake az for the AZCO V2 suite. ETag-faithful to az CLI 2.84: an empty or
+# '*' --if-match is an UNCONDITIONAL replace; a missing row is exit 3 +
+# ResourceNotFound; a missing table is exit 3 + TableNotFound. Models
+# table-scope RBAC via FAKE_ALLOWED_TABLES and a small Azure "world"
+# (PostgreSQL, apps, jobs/executions, activity log) with failure injection:
+#   FAKE_FAIL_AFTER_ACCEPT=<op>  apply the change, then exit 1 (lost response)
+#   FAKE_FAIL_NO_ACCEPT=<op>     exit 1 now; the change appears on a LATER read
+#   FAKE_SHOW_FAIL=<kind>        every read of that kind fails (polling failure)
 import json, os, sys
 from pathlib import Path
 a = sys.argv[1:]
 root = Path(os.environ["FAKE_TABLE_DIR"])
-log = root / "calls.log"
-with open(log, "a") as fh:
+with open(root / "calls.log", "a") as fh:
     fh.write(" ".join(a) + "\n")
 def opt(name):
     return a[a.index(name) + 1] if name in a else None
+wf = root / "world.json"
+world = json.loads(wf.read_text()) if wf.exists() else {"pg": {}, "apps": {}, "jobs": {}, "activity": [], "delayed": []}
+def save():
+    wf.write_text(json.dumps(world))
+def mutate(op, apply):
+    if os.environ.get("FAKE_FAIL_NO_ACCEPT") == op:
+        world["delayed"].append(op); save(); print("network error: connection reset", file=sys.stderr); sys.exit(1)
+    apply(); save()
+    if os.environ.get("FAKE_FAIL_AFTER_ACCEPT") == op:
+        print("network error after the request was accepted", file=sys.stderr); sys.exit(1)
+    sys.exit(0)
+def settle_delayed(op, apply):
+    if op in world["delayed"]:
+        world["delayed"].remove(op); apply(); save()
+def show_fail(kind):
+    if os.environ.get("FAKE_SHOW_FAIL") == kind:
+        print("transient read failure", file=sys.stderr); sys.exit(1)
+q = opt("--query") or ""
 if a[:2] == ["storage", "entity"]:
     op, table = a[2], opt("--table-name")
-    allowed = os.environ.get("FAKE_ALLOWED_TABLES", "").split(",")
-    if table not in allowed:
+    if table not in os.environ.get("FAKE_ALLOWED_TABLES", "").split(","):
         print("AuthorizationPermissionMismatch: This request is not authorized to perform this operation.", file=sys.stderr); sys.exit(1)
     if table not in os.environ.get("FAKE_EXISTING_TABLES", "").split(","):
         print("(TableNotFound) The table specified does not exist.", file=sys.stderr); sys.exit(3)
@@ -404,7 +488,87 @@ if a[:2] == ["storage", "entity"]:
             print("(UpdateConditionNotSatisfied) 412", file=sys.stderr); sys.exit(1)
         n = int(cur["etag"].split('"')[1]) + 1
         kv["etag"] = f'W/"{n}"'; f.write_text(json.dumps(kv)); sys.exit(0)
+if a[:2] == ["postgres", "flexible-server"]:
+    name = opt("--name") or opt("-n")
+    up = lambda: world["pg"].__setitem__(name, "Ready")
+    down = lambda: world["pg"].__setitem__(name, "Stopped")
+    if a[2] == "show":
+        show_fail("pg"); settle_delayed("pg_start", up); settle_delayed("pg_stop", down)
+        print(f"/rid/pg/{name}" if q == "id" else world["pg"].get(name, "Stopped")); sys.exit(0)
+    if a[2] == "start":
+        mutate("pg_start", up)
+    if a[2] == "stop":
+        mutate("pg_stop", down)
+if a[:1] == ["containerapp"] and len(a) > 1 and a[1] in ("show", "start", "stop", "update"):
+    name = opt("--name") or opt("-n")
+    app = world["apps"].setdefault(name, {"runningStatus": "Stopped", "image": "img@sha256:old", "provisioningState": "Succeeded"})
+    if a[1] == "show":
+        show_fail("app")
+        settle_delayed("app_start", lambda: app.update(runningStatus="Running"))
+        settle_delayed("app_stop", lambda: app.update(runningStatus="Stopped"))
+        if q == "id": print(f"/rid/app/{name}")
+        elif "runningStatus" in q: print(app["runningStatus"])
+        elif "join" in q: print(f"{app['image']} {app['provisioningState']}")
+        elif q.startswith("{image"): print(json.dumps({"image": app["image"], "provisioningState": app["provisioningState"]}))
+        elif "containers[0].image" in q: print(app["image"])
+        else: print(json.dumps(app))
+        sys.exit(0)
+    if a[1] == "start": mutate("app_start", lambda: app.update(runningStatus="Running"))
+    if a[1] == "stop": mutate("app_stop", lambda: app.update(runningStatus="Stopped"))
+    if a[1] == "update": mutate("app_update", lambda: app.update(image=opt("--image"), provisioningState="Succeeded"))
+if a[:2] == ["containerapp", "job"]:
+    if a[2] == "list":
+        print("\n".join(world["jobs"])); sys.exit(0)
+    name = opt("--name") or opt("-n")
+    job = world["jobs"].setdefault(name, {"image": "img@sha256:old", "provisioningState": "Succeeded", "executions": []})
+    if a[2] == "show":
+        show_fail("job")
+        if q == "id": print(f"/rid/job/{name}")
+        elif "join" in q: print(f"{job['image']} {job['provisioningState']}")
+        elif q.startswith("{image"): print(json.dumps({"image": job["image"], "provisioningState": job["provisioningState"]}))
+        elif "containers[0].image" in q: print(job["image"])
+        else: print(json.dumps(job))
+        save(); sys.exit(0)
+    if a[2] == "update":
+        mutate("job_update", lambda: job.update(image=opt("--image"), provisioningState="Succeeded"))
+    if a[2] == "start":
+        ex = {"name": f"{name}-x{len(job['executions']) + 1}", "status": os.environ.get("FAKE_EXEC_STATUS", "Succeeded"),
+              "startTime": os.environ.get("FAKE_NOW_ISO", "2099-01-01T00:00:00+00:00")}
+        job["executions"].append(ex); save()
+        if os.environ.get("FAKE_FAIL_AFTER_ACCEPT") == "job_start":
+            print("network error after the request was accepted", file=sys.stderr); sys.exit(1)
+        print(json.dumps({"name": ex["name"]})); sys.exit(0)
+    if a[2] == "execution":
+        show_fail("execution")
+        if a[3] == "list":
+            print(json.dumps(job["executions"] if "name:name" in q else [{"status": e["status"]} for e in job["executions"]])); sys.exit(0)
+        if a[3] == "show":
+            e = next((e for e in job["executions"] if e["name"] == opt("--job-execution-name")), None)
+            if e is None: sys.exit(3)
+            print(e["status"] if "status" in q else json.dumps({"name": e["name"], "properties": {"status": e["status"]}})); sys.exit(0)
+if a[:3] == ["monitor", "activity-log", "list"]:
+    print(json.dumps(world.get("activity", []))); sys.exit(0)
+if a[:2] == ["containerapp", "env"]:
+    print("Succeeded"); sys.exit(0)
 print("fake az: unsupported: " + " ".join(a), file=sys.stderr); sys.exit(1)
+'''
+
+FAKE_GH = r'''#!/usr/bin/env python3
+# Fake gh: `run view <id> --json status,updatedAt` from $FAKE_TABLE_DIR/runs.json
+# (default: completed long ago); `run list` -> [].
+import json, os, sys
+from pathlib import Path
+a = sys.argv[1:]
+root = Path(os.environ["FAKE_TABLE_DIR"])
+if a[:2] == ["run", "view"]:
+    runs = json.loads((root / "runs.json").read_text()) if (root / "runs.json").exists() else {}
+    r = runs.get(a[2], {"status": "completed", "updatedAt": "2000-01-01T00:00:00Z"})
+    if r.get("status") == "ERROR":
+        sys.exit(1)
+    print(json.dumps(r)); sys.exit(0)
+if a[:2] == ["run", "list"]:
+    print("[]"); sys.exit(0)
+sys.exit(1)
 '''
 
 V2_SCRIPT = r'''
@@ -477,6 +641,159 @@ row=$(lifecycle_row_read dev state)
 stale=$(echo "$row" | jq -r .etag)
 lifecycle_row_write dev state "$(echo "$row" | jq -c 'del(.etag)')" "$stale" >/dev/null && \
 lifecycle_row_write dev state "$(echo "$row" | jq -c 'del(.etag)')" "$stale" 2>/dev/null && result stale-etag-412 FAIL || result stale-etag-412 PASS
+
+# ===== I1-VM-R1: F1-F5 scenarios against the modelled Azure world ==============
+OVR="$FAKE_TABLE_DIR/../overrides.sh"
+cat > "$OVR" <<'OVREOF'
+lifecycle_sleep() { :; }
+lifecycle_utc_now() {  # deterministic clock: +6 minutes per call
+  local n; n=$(cat "$FAKE_TABLE_DIR/clock" 2>/dev/null || echo 0); echo $((n + 1)) > "$FAKE_TABLE_DIR/clock"
+  python3 -I -c 'import sys, datetime as d; print((d.datetime(2030, 1, 1, tzinfo=d.timezone.utc) + d.timedelta(minutes=6 * int(sys.argv[1]))).isoformat())' "$n"
+}
+OVREOF
+source "$OVR"
+export NOETVA_POLL_SECONDS=300 NOETVA_RECONCILE_GAP_SECONDS=0 NOETVA_VERIFY_IMAGE=verify@sha256:v2
+T="$FAKE_TABLE_DIR/noetvalifecycledev"
+EVF="$FAKE_TABLE_DIR/../evidence.json"
+echo '{"status":"PASS","contentFingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","specVersion":"1","runtimeMetadata":{}}' > "$EVF"
+world() { echo "$1" > "$FAKE_TABLE_DIR/world.json"; }
+RUNNING_WORLD='{"pg":{"noetva-dev-eus2-pg":"Ready"},"apps":{"noetva-dev-eus2-frontend":{"runningStatus":"Running","image":"img@sha256:old","provisioningState":"Succeeded"},"noetva-dev-eus2-backend":{"runningStatus":"Running","image":"img@sha256:old","provisioningState":"Succeeded"}},"jobs":{},"activity":[],"delayed":[]}'
+reset_env() {  # fresh DORMANT-adopted dev with the given state and a running world
+  rm -rf "$T" "$FAKE_TABLE_DIR/runs.json" "$FAKE_TABLE_DIR/clock"; : > "$FAKE_TABLE_DIR/calls.log"
+  unset NOETVA_OPERATION_ID NOETVA_FENCING_TOKEN NOETVA_OPERATION_KIND FAKE_FAIL_AFTER_ACCEPT FAKE_FAIL_NO_ACCEPT FAKE_SHOW_FAIL
+  world "$RUNNING_WORLD"
+  lifecycle_row_write dev state "$(lc_cli adopt-dormant --environment dev --confirm ADOPT-DORMANT-dev --actor v2 --evidence-json "$ev" | jq -c .entity)" INSERT >/dev/null
+  python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["state"]=sys.argv[2]; json.dump(d, open(p, "w"))' "$T/noetva-state.json" "$1"
+}
+age_ownership() {  # simulate 5 h passing for the current owner (lease, deadline, intent)
+  python3 -I -c 'import json,sys,datetime as d
+p=sys.argv[1]; r=json.load(open(p))
+for k in ("acquiredAt","leaseExpiresAt","operationDeadlineAt","pendingMutationIssuedAt","unknownSince"):
+    if r.get(k): r[k]=(d.datetime.fromisoformat(r[k])-d.timedelta(hours=5)).isoformat()
+json.dump(r, open(p, "w"))' "$T/noetva-ownership.json"
+}
+own() { lifecycle_row_read dev ownership | jq -r ".$1 // \"\""; }
+st() { lifecycle_row_read dev state | jq -r .state; }
+wpg() { jq -r '.pg["noetva-dev-eus2-pg"]' "$FAKE_TABLE_DIR/world.json"; }
+napp() { jq -r ".apps[\"noetva-dev-eus2-$1\"].runningStatus" "$FAKE_TABLE_DIR/world.json"; }
+calls() { grep -c -- "$1" "$FAKE_TABLE_DIR/calls.log" || true; }
+killed() { bash -c "source '%(ops)s'; source '$OVR'; set +e; $1" >/dev/null 2>&1; }
+RG=rg-noetva-dev; PG=noetva-dev-eus2-pg; FE=noetva-dev-eus2-frontend
+
+# F1: every failure mode of a mutation is OUTCOME_UNKNOWN, never "no change"
+# dynamic-results: 3
+for mode in "FAKE_FAIL_AFTER_ACCEPT=pg_start:accepted-lost-response" "FAKE_FAIL_NO_ACCEPT=pg_start:delayed-acceptance" "FAKE_SHOW_FAIL=pg:polling-failure"; do
+  reset_env DORMANT; world '{"pg":{"noetva-dev-eus2-pg":"Stopped"},"apps":{},"jobs":{},"activity":[],"delayed":[]}'
+  ownership_acquire dev START >/dev/null
+  assign=$(echo "$mode" | cut -d: -f1); export "$assign"
+  mutate_with_ownership dev pg_start "$PG" postgres_start_wait "$RG" "$PG" 2>/dev/null; rc=$?
+  unset "$(echo "$assign" | cut -d= -f1)"
+  [ "$rc" = 2 ] && [ "$(own condition)" = OUTCOME_UNKNOWN ] && [ -n "$(own pendingMutationId)" ] && result "f1-${mode##*:}-is-unknown" PASS || result "f1-${mode##*:}-is-unknown" FAIL
+done
+reset_env DORMANT
+ownership_acquire dev START >/dev/null
+mut_rc1() { az postgres flexible-server start --resource-group "$RG" --name "$PG" --no-wait --output none >/dev/null 2>&1; return 1; }
+mutate_with_ownership dev pg_start "$PG" mut_rc1 2>/dev/null; rc=$?
+[ "$rc" = 2 ] && [ "$(own condition)" = OUTCOME_UNKNOWN ] && result f1-plain-failure-rc1-is-unknown PASS || result f1-plain-failure-rc1-is-unknown FAIL
+reset_env DORMANT; world '{"pg":{"noetva-dev-eus2-pg":"Stopped"},"apps":{},"jobs":{},"activity":[],"delayed":[]}'
+ownership_acquire dev START >/dev/null
+FAKE_FAIL_NO_ACCEPT=app_start mutate_with_ownership dev app_start "$FE" containerapp_start_wait "$RG" "$FE" 2>/dev/null; rc=$?
+[ "$rc" = 2 ] && [ "$(own condition)" = OUTCOME_UNKNOWN ] && result f1-network-interruption-is-unknown PASS || result f1-network-interruption-is-unknown FAIL
+ownership_release dev >/dev/null 2>&1 && result f1-unknown-never-released FAIL || result f1-unknown-never-released PASS
+reset_env DORMANT; world '{"pg":{"noetva-dev-eus2-pg":"Stopped"},"apps":{},"jobs":{},"activity":[],"delayed":[]}'
+killed "ownership_acquire dev START; postgres_start_wait() { az postgres flexible-server start --resource-group \"\$1\" --name \"\$2\" --no-wait --output none; kill -9 \$\$; }; mutate_with_ownership dev pg_start $PG postgres_start_wait $RG $PG"
+[ -n "$(own pendingMutationId)" ] && [ "$(wpg)" = Ready ] && result f1-cancellation-after-acceptance-keeps-intent PASS || result f1-cancellation-after-acceptance-keeps-intent FAIL
+
+# F2 + F3: reconciliation is kind-specific, evidence-based and never re-issues
+reset_env STARTING_APPLICATION; world '{"pg":{"noetva-dev-eus2-pg":"Ready"},"apps":{},"jobs":{},"activity":[],"delayed":[]}'
+ownership_acquire dev START >/dev/null
+FAKE_FAIL_NO_ACCEPT=app_start mutate_with_ownership dev app_start "$FE" containerapp_start_wait "$RG" "$FE" >/dev/null 2>&1
+age_ownership
+lifecycle_reconcile_pending dev "$RG" >/dev/null 2>&1
+[ "$(napp frontend)" = Running ] && [ -z "$(own pendingMutationId)" ] && [ "$(calls 'containerapp start')" = 1 ] && result f2-app-running-reconciles-as-applied PASS || result f2-app-running-reconciles-as-applied FAIL
+[ "$(st)" = FAILED_START ] && result f3-reconciled-operation-recorded-failed PASS || result f3-reconciled-operation-recorded-failed FAIL
+
+reset_env READY
+ownership_acquire dev DEPLOY >/dev/null
+MUT_EXPECTED=img@sha256:new MUT_PRIOR=img@sha256:old FAKE_FAIL_AFTER_ACCEPT=job_update \
+  mutate_with_ownership dev job_update noetva-dev-eus2-migrate containerapp_job_update_wait "$RG" noetva-dev-eus2-migrate img@sha256:new >/dev/null 2>&1
+age_ownership
+lifecycle_reconcile_pending dev "$RG" >/dev/null 2>&1
+[ -z "$(own pendingMutationId)" ] && [ "$(calls 'containerapp job update')" = 1 ] && result f3-job-update-reconciled-by-configuration PASS || result f3-job-update-reconciled-by-configuration FAIL
+[ "$(st)" = READY ] && result f3-reconcile-leaves-ready-environment-ready PASS || result f3-reconcile-leaves-ready-environment-ready FAIL
+
+reset_env READY
+ownership_acquire dev DEPLOY >/dev/null
+FAKE_FAIL_AFTER_ACCEPT=job_start mutate_with_ownership dev migration_job_start noetva-dev-eus2-migrate containerapp_job_start_wait "$RG" noetva-dev-eus2-migrate 900 >/dev/null 2>&1
+age_ownership
+lifecycle_reconcile_pending dev "$RG" >/dev/null 2>&1
+[ -z "$(own pendingMutationId)" ] && [ "$(calls 'containerapp job start')" = 1 ] && result f3-migration-start-reconciled-never-rerun PASS || result f3-migration-start-reconciled-never-rerun FAIL
+
+reset_env READY
+ownership_acquire dev DEPLOY >/dev/null
+FAKE_EXEC_STATUS=Running FAKE_FAIL_AFTER_ACCEPT=job_start mutate_with_ownership dev golden_restore_start noetva-dev-eus2-golden-restore containerapp_job_start_wait "$RG" noetva-dev-eus2-golden-restore 900 >/dev/null 2>&1
+age_ownership
+lifecycle_reconcile_pending dev "$RG" >/dev/null 2>&1; rc=$?
+[ "$rc" != 0 ] && [ -n "$(own pendingMutationId)" ] && [ "$(calls 'containerapp job start')" = 1 ] && result f3-active-execution-stays-unknown PASS || result f3-active-execution-stays-unknown FAIL
+
+reset_env READY
+ownership_acquire dev DEPLOY >/dev/null
+FAKE_FAIL_AFTER_ACCEPT=job_update mutate_with_ownership dev job_update noetva-dev-eus2-migrate containerapp_job_update_wait "$RG" noetva-dev-eus2-migrate img@sha256:new >/dev/null 2>&1; rc=$?
+[ "$rc" != 0 ] && [ "$(calls 'containerapp job update')" = 0 ] && result f3-update-intent-requires-expected-and-prior PASS || result f3-update-intent-requires-expected-and-prior FAIL
+
+reset_env READY
+ownership_acquire dev START >/dev/null 2>&1
+FAKE_FAIL_AFTER_ACCEPT=pg_stop mutate_with_ownership dev pg_stop "$PG" postgres_stop_wait "$RG" "$PG" >/dev/null 2>&1
+echo '{"v2-run":{"status":"in_progress","updatedAt":null}}' > "$FAKE_TABLE_DIR/runs.json"
+age_ownership
+lifecycle_reconcile_pending dev "$RG" >/dev/null 2>&1 && result f3-reconcile-requires-completed-run FAIL || result f3-reconcile-requires-completed-run PASS
+
+# F4: a Stop interrupted at EVERY boundary is recoverable only through governance
+# dynamic-results: 5
+for b in after-drain-requested app-stop-accepted-no-outcome after-apps-stopped pg-stop-accepted-no-outcome pg-stopped-before-dormant; do
+  reset_env READY
+  case "$b" in
+    after-drain-requested) killed "lifecycle_stop_begin dev $RG; kill -9 \$\$" ;;
+    app-stop-accepted-no-outcome) killed "lifecycle_stop_begin dev $RG; containerapp_stop_wait() { az containerapp stop --resource-group \"\$1\" --name \"\$2\" --output none; kill -9 \$\$; }; lifecycle_stop_apps dev $RG" ;;
+    after-apps-stopped) killed "lifecycle_stop_begin dev $RG && lifecycle_stop_apps dev $RG; kill -9 \$\$" ;;
+    pg-stop-accepted-no-outcome) killed "lifecycle_stop_begin dev $RG && lifecycle_stop_apps dev $RG; postgres_stop_wait() { az postgres flexible-server stop --resource-group \"\$1\" --name \"\$2\" --no-wait --output none; kill -9 \$\$; }; lifecycle_stop_database dev $RG '$EVF'" ;;
+    pg-stopped-before-dormant) killed "lifecycle_stop_begin dev $RG && lifecycle_stop_apps dev $RG; lifecycle_utc_now() { kill -9 \$\$; }; lifecycle_stop_database dev $RG '$EVF'" ;;
+  esac
+  interrupted=$(st); ok=true
+  case "$interrupted" in DRAIN_REQUESTED|STOPPING_*) ;; *) ok=false ;; esac
+  ( unset NOETVA_OPERATION_ID; ownership_acquire dev CONTAINMENT >/dev/null 2>&1 ) && ok=false        # fresh lease: refused
+  age_ownership
+  echo '{"v2-run":{"status":"in_progress","updatedAt":null}}' > "$FAKE_TABLE_DIR/runs.json"
+  ( lifecycle_stop_recover_begin dev "$RG" >/dev/null 2>&1 ) && ok=false                               # expiry alone: refused
+  rm -f "$FAKE_TABLE_DIR/runs.json"
+  ( ownership_acquire dev CONTAINMENT >/dev/null 2>&1 ) && ok=false                                    # only STOP may recover a Stop
+  if [ -n "$(own pendingMutationId)" ]; then
+    ( lifecycle_stop_recover_begin dev "$RG" >/dev/null 2>&1 ) && ok=false                             # unresolved intent: reconcile first
+    lifecycle_reconcile_pending dev "$RG" >/dev/null 2>&1 || ok=false
+    [ "$(st)" = FAILED_STOP ] || ok=false
+    lifecycle_stop_begin dev "$RG" >/dev/null 2>&1 || ok=false
+  else
+    lifecycle_stop_recover_begin dev "$RG" >/dev/null 2>&1 || ok=false
+  fi
+  lifecycle_stop_apps dev "$RG" >/dev/null 2>&1 && lifecycle_stop_database dev "$RG" "$EVF" >/dev/null 2>&1 || ok=false
+  [ "$(st)" = DORMANT ] && [ "$(wpg)" = Stopped ] && [ "$(napp frontend)" = Stopped ] && [ "$(napp backend)" = Stopped ] \
+    && [ "$(lc_cli ownership status --ownership-row-json "$(lifecycle_row_read dev ownership)" | jq -r .held)" = false ] || ok=false
+  [ "$ok" = true ] && result "f4-stop-interrupted-$b-recovers" PASS || result "f4-stop-interrupted-$b-recovers" FAIL
+done
+reset_env STOPPING_APPLICATION
+lifecycle_stop_recover_begin dev "$RG" >/dev/null 2>&1 && result f4-inconsistent-journal-refused FAIL || result f4-inconsistent-journal-refused PASS
+
+# F5: an abandoned deployment never stops a READY environment
+reset_env READY
+ownership_acquire dev DEPLOY >/dev/null; unset NOETVA_OPERATION_ID
+age_ownership
+a=$(lc_cli abandoned-action --environment dev --current-row-json "$(lifecycle_row_read dev state)" --ownership-row-json "$(lifecycle_row_read dev ownership)" | jq -r .action)
+[ "$a" = ALERT_STEADY_ENVIRONMENT ] && result f5-abandoned-deploy-on-ready-only-alerts PASS || result f5-abandoned-deploy-on-ready-only-alerts FAIL
+: > "$FAKE_TABLE_DIR/calls.log"
+lifecycle_release_abandoned dev >/dev/null 2>&1
+[ "$(st)" = READY ] && [ "$(napp frontend)" = Running ] && [ "$(wpg)" = Ready ] && ! grep -qE "containerapp (stop|start)|flexible-server (stop|start)" "$FAKE_TABLE_DIR/calls.log" \
+  && [ "$(lc_cli ownership status --ownership-row-json "$(lifecycle_row_read dev ownership)" | jq -r .held)" = false ] \
+  && result f5-release-abandoned-changes-no-resource PASS || result f5-release-abandoned-changes-no-resource FAIL
 '''
 
 
@@ -485,8 +802,10 @@ def check_v2_shim_integration():
         tmp_path = Path(tmp)
         fake = tmp_path / "bin" / "az"
         fake.parent.mkdir()
-        fake.write_text(FAKE_AZ)
-        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+        for name, body in (("az", FAKE_AZ), ("gh", FAKE_GH)):
+            tool = fake.parent / name
+            tool.write_text(body)
+            tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
         tables = tmp_path / "tables"
         tables.mkdir()
         env = dict(os.environ)
@@ -500,11 +819,11 @@ def check_v2_shim_integration():
             check("[SHIM] V2-suite-ran", False, (proc.stdout + proc.stderr)[-800:])
         for name, verdict in found:
             check(f"[SHIM] V2-{name}", verdict == "PASS", verdict)
-        expected = len(set(re.findall(r"result ([a-z0-9-]+) (?:PASS|FAIL)", V2_SCRIPT)))
+        expected = len(set(re.findall(r"result ([a-z0-9-]+) (?:PASS|FAIL)", V2_SCRIPT))) + sum(int(n) for n in re.findall(r"# dynamic-results: (\d+)", V2_SCRIPT))
         check("[SHIM] V2-all-scenarios-reported", len(found) == expected, f"{len(found)}/{expected} scenarios reported")
 
 
-ALL = [check_bicep_compiles, check_legacy_invariants, check_drift_corrections, check_triggers, check_mutation_confinement,
+ALL = [check_bicep_compiles, check_legacy_invariants, check_drift_corrections, check_triggers, check_mutation_confinement, check_mutation_failure_is_unknown,
        check_job_start_confinement, check_authority_and_retirements, check_verify_credential_confinement, check_log_hygiene,
        check_workflow_permissions, check_rbac_shape, check_policy_shape, check_db_verify_contract, check_v2_shim_integration]
 

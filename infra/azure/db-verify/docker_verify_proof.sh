@@ -20,6 +20,8 @@
 #   V3(9)  an unsupported column type fails closed
 #   V3(10) another session is counted while its query text is hidden
 #   V3(11) no row value appears in any evidence or output
+#   V3(12) row-level security on a covered table fails closed
+#          (RLS_COVERAGE_UNPROVEN, no fingerprint) and the case cleans up
 #
 # Every resource is named azco-v3-*; the EXIT trap removes exactly those.
 set -euo pipefail
@@ -210,6 +212,16 @@ psql_as noetva_migrate -c "ALTER TABLE azco_v3_probe ADD COLUMN pt point" >/dev/
 E=$(run_verify)
 check "$(j "$E" "e['status']=='FAIL' and 'UNSUPPORTED_TYPE' in e['reasons'] and e['contentFingerprint'] is None")" "V3(9) unsupported column type (point) fails closed with no fingerprint"
 psql_as noetva_migrate -c "ALTER TABLE azco_v3_probe DROP COLUMN pt" >/dev/null
+
+# ---- V3(12): row-level security fails closed (F8) ---------------------------
+psql_as noetva_migrate -c "ALTER TABLE azco_v3_probe ENABLE ROW LEVEL SECURITY" >/dev/null
+E=$(run_verify)
+check "$(j "$E" "e['status']=='FAIL' and 'RLS_COVERAGE_UNPROVEN' in e['reasons'] and 'public.azco_v3_probe' in e['rlsEnabledTables']")" \
+  "V3(12) RLS-enabled table is detected and the evidence FAILS with RLS_COVERAGE_UNPROVEN"
+check "$(j "$E" "e['contentFingerprint'] is None")" "V3(12) no content fingerprint is produced under RLS"
+psql_as noetva_migrate -c "ALTER TABLE azco_v3_probe DISABLE ROW LEVEL SECURITY" >/dev/null
+E=$(run_verify)
+check "$(j "$E" "e['status']=='PASS' and not e['rlsEnabledTables'] and e['contentFingerprint'] is not None")" "V3(12) cleanup: RLS removed, verification PASSES again"
 
 # ---- V3(10): other session counted, query text hidden -----------------------
 docker exec -d "$PG" psql -X -U noetva_app -d ctec -c "SELECT pg_sleep(60)"
