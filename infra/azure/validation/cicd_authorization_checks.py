@@ -257,8 +257,15 @@ def check_verify_image_and_probe() -> None:
     matrix = json.loads(read(INFRA / "cicd" / "cicd_permission_matrix.json"))
     unsafe = [p["id"] for p in matrix["probes"] if p.get("kind", "arm") == "arm" and p["method"] in ("delete",)
               and not (p.get("onlyIfAbsent") or "absent" in p["path"])]
-    starts = [p["id"] for p in matrix["probes"] if p.get("kind", "arm") == "arm" and p["path"].endswith("/start") and p["method"] != "post"]
-    check("[STATIC] P1-probe-matrix-non-mutating", not unsafe and not starts, f"unsafe={unsafe}")
+    live_starts = [p["id"] for p in matrix["probes"] if p.get("kind", "arm") == "arm" and p["path"].endswith("/start")
+                   and not (p.get("onlyIfAbsent") or "absent" in p["path"] or (p.get("requiresIsolated") and "cdd096-probe-job" in p["path"]))]
+    try:
+        json.loads(matrix["invalidBody"])
+        parseable = True
+    except ValueError:
+        parseable = False
+    check("[STATIC] P1-probe-matrix-non-mutating", not unsafe and not live_starts and not parseable,
+          f"unsafe deletes={unsafe} live starts={live_starts} parseable body={parseable}")
     ev = read(INFRA / "cicd" / "evaluate_permissions.py")
     check("[STATIC] P1-same-image-confirm-gated", 'f"PROBE-SAME-IMAGE-{a.environment}"' in ev, "confirm string required")
 

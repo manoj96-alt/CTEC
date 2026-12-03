@@ -153,8 +153,10 @@ def probe_argv(probe: dict, ctx: Context, matrix: dict) -> list[str]:
     if kind == "arm":
         url = f"https://management.azure.com{ctx.fill(probe['path'])}?api-version={matrix['apiVersions'][probe['api']]}"
         argv = ["az", "rest", "--method", probe["method"], "--url", url, "--output", "none"]
-        if probe["method"] in ("put", "patch", "post") and not probe.get("readOnly"):
-            argv += ["--body", json.dumps(matrix["invalidBody"])]
+        if probe.get("realStart"):  # only ever against the disposable isolated probe job
+            argv += ["--body", "{}"]
+        elif probe["method"] in ("put", "patch", "post") and not probe.get("readOnly"):
+            argv += ["--body", matrix["invalidBody"]]  # malformed JSON: can never be parsed, so never applied
         return argv
     if kind == "table-insert":  # an invalid key: authorization is evaluated before validation
         return ["az", "storage", "entity", "insert", "--account-name", ctx.storage_account, "--table-name", ctx.fill(probe["table"]),
@@ -162,16 +164,23 @@ def probe_argv(probe: dict, ctx: Context, matrix: dict) -> list[str]:
     if kind == "table-read":
         return ["az", "storage", "entity", "show", "--account-name", ctx.storage_account, "--table-name", ctx.fill(probe["table"]),
                 "--partition-key", "noetva", "--row-key", "state", "--auth-mode", "login", "--query", "state", "--output", "none"]
+    if kind == "attach-identity":  # isolated probe job only; expected LinkedAuthorizationFailed
+        identity = f"/subscriptions/{ctx.subscription}/resourceGroups/rg-noetva-{ctx.environment}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{ctx.fill(probe['identity'])}"
+        return ["az", "containerapp", "job", "identity", "assign", "--resource-group", f"rg-noetva-{ctx.environment}",
+                "--name", ctx.fill(probe["job"]), "--user-assigned", identity, "--output", "none"]
     if kind == "secret-get":  # output discarded; only the outcome class is kept
         return ["az", "keyvault", "secret", "show", "--vault-name", ctx.fill(probe["vault"]), "--name", probe["secret"],
                 "--query", "attributes.enabled", "--output", "none"]
     raise ValueError(f"unknown probe kind {kind}")
 
 
-def run_probes(matrix: dict, ctx: Context, runner: Runner) -> list[dict]:
+def run_probes(matrix: dict, ctx: Context, runner: Runner, *, isolated: bool = False) -> list[dict]:
     results = []
     for probe in matrix["probes"]:
         if ctx.environment not in probe.get("envs", ["dev", "demo"]):
+            continue
+        if probe.get("requiresIsolated") and not isolated:
+            results.append({"id": probe["id"], "expect": probe["expect"], "outcome": "NOT_RUN_NO_ISOLATED_JOB", "pass": None})
             continue
         if probe.get("onlyIfAbsent"):
             rc, _, err = runner(["az", "rest", "--method", "get", "--output", "none", "--url",
@@ -256,6 +265,8 @@ def main(argv: list[str] | None = None, runner: Runner = subprocess_runner, http
     run.add_argument("--storage-account", default="")
     run.add_argument("--foreign-login", action="append", default=[], help="name=outcome of a foreign OIDC login step")
     run.add_argument("--same-image-confirm", default="", help="PROBE-SAME-IMAGE-<env> enables P7")
+    run.add_argument("--isolated-probe-job", action="store_true",
+                     help="the operator created the disposable <prefix>-cdd096-probe-job (and, for N4i, granted R-JOB on it)")
     asg = sub.add_parser("assignments")
     asg.add_argument("--environment", choices=["dev", "demo"], required=True)
     asg.add_argument("--matrix", default=str(Path(__file__).with_name("cicd_permission_matrix.json")))
@@ -272,7 +283,7 @@ def main(argv: list[str] | None = None, runner: Runner = subprocess_runner, http
             print("FAIL cannot determine the subscription; nothing was probed")
             return 1
         ctx = Context(a.environment, out.strip(), a.storage_account)
-        results = run_probes(matrix, ctx, runner)
+        results = run_probes(matrix, ctx, runner, isolated=a.isolated_probe_job)
         results.append(registry_push_probe(ctx, runner, http))
         if a.same_image_confirm:
             if a.same_image_confirm != f"PROBE-SAME-IMAGE-{a.environment}":
@@ -288,6 +299,8 @@ def main(argv: list[str] | None = None, runner: Runner = subprocess_runner, http
     else:
         listings, lines = json.loads(a.listings_json), []
         for key, spec in matrix["permissions"].items():
+            if a.environment not in spec.get("envs", ["dev", "demo"]):
+                continue
             if key not in listings:
                 lines.append(f"FAIL {key}: listing missing")
                 continue

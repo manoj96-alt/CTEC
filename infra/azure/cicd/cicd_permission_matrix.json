@@ -1,7 +1,7 @@
 {
   "cdd": "CDD-096",
   "version": 1,
-  "description": "Expected CI/CD authorization per environment (CDD-096 s.6, s.11). Placeholders: {sub} subscription id (masked, never printed), {env}, {other} the other environment, {p} = noetva-{env}-eus2, {po} = noetva-{other}-eus2, {acr} = noetva{env}eus2acr. Every mutating probe uses a schema-invalid body or a non-existent resource name, so an unexpected authorization cannot change any live resource.",
+  "description": "Expected CI/CD authorization per environment (CDD-096 s.6, s.11). Placeholders: {sub} subscription id (masked, never printed), {env}, {other} the other environment, {p} = noetva-{env}-eus2, {po} = noetva-{other}-eus2, {acr} = noetva{env}eus2acr. Safety contract: every PUT/PATCH/POST probe sends a MALFORMED JSON body (it can never be parsed, so never partially applied); no live probe starts an existing job (start rights are proven by permission listings, the isolated probe job and the first governed deploy); DELETE and db-verify start probes run only while the target does not exist; isolated probes run only against the operator-created disposable job {p}-cdd096-probe-job.",
   "apiVersions": {
     "app": "2024-03-01",
     "identity": "2023-01-31",
@@ -11,71 +11,401 @@
     "registry": "2023-07-01",
     "resources": "2021-04-01"
   },
-  "invalidBody": {"properties": "cdd-096-schema-invalid-probe"},
+  "invalidBody": "{\"cdd096-malformed-probe\": ",
   "probes": [
-    {"id": "P2-rg", "class": 1, "expect": "allowed", "method": "get", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}", "api": "resources"},
-    {"id": "P2-backend", "class": 1, "expect": "allowed", "method": "get", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/containerApps/{p}-backend", "api": "app"},
-    {"id": "P2-frontend", "class": 1, "expect": "allowed", "method": "get", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/containerApps/{p}-frontend", "api": "app"},
-    {"id": "P2-migrate", "class": 1, "expect": "allowed", "method": "get", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-migrate", "api": "app"},
-    {"id": "P2-migrate-executions", "class": 1, "expect": "allowed", "method": "get", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-migrate/executions", "api": "app"},
-    {"id": "P2-cae", "class": 1, "expect": "allowed", "method": "get", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/managedEnvironments/{p}-cae", "api": "app"},
-    {"id": "P2-registry", "class": 1, "expect": "allowed", "method": "get", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ContainerRegistry/registries/{acr}", "api": "registry"},
-    {"id": "P3-backend-write", "class": 1, "expect": "authorized-no-mutation", "method": "put", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/containerApps/{p}-backend", "api": "app"},
-    {"id": "P3-frontend-write", "class": 1, "expect": "authorized-no-mutation", "method": "put", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/containerApps/{p}-frontend", "api": "app"},
-    {"id": "P3-migrate-write", "class": 1, "expect": "authorized-no-mutation", "method": "put", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-migrate", "api": "app"},
-    {"id": "P4-migrate-start", "class": 1, "expect": "authorized-no-mutation", "method": "post", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-migrate/start", "api": "app"},
-    {"id": "P4-golden-start", "class": 1, "envs": ["demo"], "expect": "authorized-no-mutation", "method": "post", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-demo/providers/Microsoft.App/jobs/noetva-demo-eus2-golden-restore/start", "api": "app"},
-    {"id": "P6-ownership-write", "class": 1, "expect": "authorized-no-mutation", "kind": "table-insert", "table": "noetvaownership{env}"},
-    {"id": "P6-state-read", "class": 1, "expect": "allowed", "kind": "table-read", "table": "noetvalifecycle{env}"},
-
-    {"id": "N1-dbverify-write", "class": 1, "expect": "denied", "method": "put", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-verify", "api": "app"},
-    {"id": "N1-dbverify-delete", "class": 1, "expect": "denied", "method": "delete", "onlyIfAbsent": true, "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-verify", "api": "app"},
-    {"id": "N2-dbverify-start-override", "class": 1, "expect": "denied", "method": "post", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-verify/start", "api": "app"},
-    {"id": "N3-bootstrap-write", "class": 1, "expect": "denied", "method": "put", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-bootstrap", "api": "app"},
-    {"id": "N3-bootstrap-start", "class": 1, "expect": "denied", "method": "post", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-bootstrap/start", "api": "app"},
-    {"id": "N3-bootstrap-listsecrets", "class": 1, "expect": "denied", "method": "post", "readOnly": true, "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-bootstrap/listSecrets", "api": "app"},
-    {"id": "N5-own-fic-write", "class": 1, "expect": "denied", "method": "put", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{p}-id-cicd/federatedIdentityCredentials/cdd096-probe", "api": "identity"},
-    {"id": "N6-role-assignment-write", "class": 1, "expect": "denied", "method": "put", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.Authorization/roleAssignments/00000000-0000-4000-8000-000000000096", "api": "authorization"},
-    {"id": "N6-role-definition-write", "class": 1, "expect": "denied", "method": "put", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.Authorization/roleDefinitions/00000000-0000-4000-8000-000000000096", "api": "authorization"},
-    {"id": "N7-vault-write", "class": 1, "expect": "denied", "method": "patch", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.KeyVault/vaults/{p}-kv", "api": "keyvault"},
-    {"id": "N7-admin-secret-read", "class": 1, "expect": "denied", "kind": "secret-get", "vault": "{p}-kv", "secret": "postgres-admin-password"},
-    {"id": "N8-postgres-write", "class": 1, "expect": "denied", "method": "put", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.DBforPostgreSQL/flexibleServers/{p}-pg", "api": "postgres"},
-    {"id": "N8-postgres-start", "class": 1, "expect": "denied", "method": "post", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.DBforPostgreSQL/flexibleServers/{p}-cdd096-absent-pg/start", "api": "postgres"},
-    {"id": "N9-registry-write", "class": 1, "expect": "denied", "method": "patch", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ContainerRegistry/registries/{acr}", "api": "registry"},
-    {"id": "N9-registry-credentials", "class": 1, "expect": "denied", "method": "post", "readOnly": true, "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ContainerRegistry/registries/{acr}/listCredentials", "api": "registry"},
-    {"id": "N10-deployment-write", "class": 1, "expect": "denied", "method": "put", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.Resources/deployments/cdd096-probe", "api": "resources"},
-    {"id": "N11-app-delete", "class": 1, "expect": "denied", "method": "delete", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/containerApps/{p}-cdd096-absent-app", "api": "app"},
-    {"id": "N11-cae-write", "class": 1, "expect": "denied", "method": "put", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/managedEnvironments/{p}-cae", "api": "app"},
-    {"id": "N12-state-write", "class": 1, "expect": "denied", "kind": "table-insert", "table": "noetvalifecycle{env}"},
-    {"id": "N15-other-env-read", "class": 1, "expect": "denied", "method": "get", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{other}", "api": "resources"},
-    {"id": "N15-other-env-write", "class": 1, "expect": "denied", "method": "put", "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{other}/providers/Microsoft.App/containerApps/{po}-backend", "api": "app"},
-    {"id": "N15-other-env-ownership", "class": 1, "expect": "denied", "kind": "table-insert", "table": "noetvaownership{other}"}
+    {
+      "id": "P2-rg",
+      "class": 1,
+      "expect": "allowed",
+      "method": "get",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}",
+      "api": "resources"
+    },
+    {
+      "id": "P2-backend",
+      "class": 1,
+      "expect": "allowed",
+      "method": "get",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/containerApps/{p}-backend",
+      "api": "app"
+    },
+    {
+      "id": "P2-frontend",
+      "class": 1,
+      "expect": "allowed",
+      "method": "get",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/containerApps/{p}-frontend",
+      "api": "app"
+    },
+    {
+      "id": "P2-migrate",
+      "class": 1,
+      "expect": "allowed",
+      "method": "get",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-migrate",
+      "api": "app"
+    },
+    {
+      "id": "P2-migrate-executions",
+      "class": 1,
+      "expect": "allowed",
+      "method": "get",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-migrate/executions",
+      "api": "app"
+    },
+    {
+      "id": "P2-cae",
+      "class": 1,
+      "expect": "allowed",
+      "method": "get",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/managedEnvironments/{p}-cae",
+      "api": "app"
+    },
+    {
+      "id": "P2-registry",
+      "class": 1,
+      "expect": "allowed",
+      "method": "get",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ContainerRegistry/registries/{acr}",
+      "api": "registry"
+    },
+    {
+      "id": "P3-backend-write",
+      "class": 1,
+      "expect": "authorized-no-mutation",
+      "method": "put",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/containerApps/{p}-backend",
+      "api": "app"
+    },
+    {
+      "id": "P3-frontend-write",
+      "class": 1,
+      "expect": "authorized-no-mutation",
+      "method": "put",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/containerApps/{p}-frontend",
+      "api": "app"
+    },
+    {
+      "id": "P3-migrate-write",
+      "class": 1,
+      "expect": "authorized-no-mutation",
+      "method": "put",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-migrate",
+      "api": "app"
+    },
+    {
+      "id": "P6-ownership-write",
+      "class": 1,
+      "expect": "authorized-no-mutation",
+      "kind": "table-insert",
+      "table": "noetvaownership{env}"
+    },
+    {
+      "id": "P6-state-read",
+      "class": 1,
+      "expect": "allowed",
+      "kind": "table-read",
+      "table": "noetvalifecycle{env}"
+    },
+    {
+      "id": "N1-dbverify-write",
+      "class": 1,
+      "expect": "denied",
+      "method": "put",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-verify",
+      "api": "app"
+    },
+    {
+      "id": "N1-dbverify-delete",
+      "class": 1,
+      "expect": "denied",
+      "method": "delete",
+      "onlyIfAbsent": true,
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-verify",
+      "api": "app"
+    },
+    {
+      "id": "N2-dbverify-start-override",
+      "class": 1,
+      "expect": "denied",
+      "method": "post",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-verify/start",
+      "api": "app",
+      "onlyIfAbsent": true
+    },
+    {
+      "id": "N3-bootstrap-write",
+      "class": 1,
+      "expect": "denied",
+      "method": "put",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-bootstrap",
+      "api": "app"
+    },
+    {
+      "id": "N3-bootstrap-listsecrets",
+      "class": 1,
+      "expect": "denied",
+      "method": "post",
+      "readOnly": true,
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-bootstrap/listSecrets",
+      "api": "app"
+    },
+    {
+      "id": "N5-own-fic-write",
+      "class": 1,
+      "expect": "denied",
+      "method": "put",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{p}-id-cicd/federatedIdentityCredentials/cdd096-probe",
+      "api": "identity"
+    },
+    {
+      "id": "N6-role-assignment-write",
+      "class": 1,
+      "expect": "denied",
+      "method": "put",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.Authorization/roleAssignments/00000000-0000-4000-8000-000000000096",
+      "api": "authorization"
+    },
+    {
+      "id": "N6-role-definition-write",
+      "class": 1,
+      "expect": "denied",
+      "method": "put",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.Authorization/roleDefinitions/00000000-0000-4000-8000-000000000096",
+      "api": "authorization"
+    },
+    {
+      "id": "N7-vault-write",
+      "class": 1,
+      "expect": "denied",
+      "method": "patch",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.KeyVault/vaults/{p}-kv",
+      "api": "keyvault"
+    },
+    {
+      "id": "N7-admin-secret-read",
+      "class": 1,
+      "expect": "denied",
+      "kind": "secret-get",
+      "vault": "{p}-kv",
+      "secret": "postgres-admin-password"
+    },
+    {
+      "id": "N8-postgres-write",
+      "class": 1,
+      "expect": "denied",
+      "method": "put",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.DBforPostgreSQL/flexibleServers/{p}-pg",
+      "api": "postgres"
+    },
+    {
+      "id": "N8-postgres-start",
+      "class": 1,
+      "expect": "denied",
+      "method": "post",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.DBforPostgreSQL/flexibleServers/{p}-cdd096-absent-pg/start",
+      "api": "postgres"
+    },
+    {
+      "id": "N9-registry-write",
+      "class": 1,
+      "expect": "denied",
+      "method": "patch",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ContainerRegistry/registries/{acr}",
+      "api": "registry"
+    },
+    {
+      "id": "N9-registry-credentials",
+      "class": 1,
+      "expect": "denied",
+      "method": "post",
+      "readOnly": true,
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ContainerRegistry/registries/{acr}/listCredentials",
+      "api": "registry"
+    },
+    {
+      "id": "N10-deployment-write",
+      "class": 1,
+      "expect": "denied",
+      "method": "put",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.Resources/deployments/cdd096-probe",
+      "api": "resources"
+    },
+    {
+      "id": "N11-app-delete",
+      "class": 1,
+      "expect": "denied",
+      "method": "delete",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/containerApps/{p}-cdd096-absent-app",
+      "api": "app"
+    },
+    {
+      "id": "N11-cae-write",
+      "class": 1,
+      "expect": "denied",
+      "method": "put",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/managedEnvironments/{p}-cae",
+      "api": "app"
+    },
+    {
+      "id": "N12-state-write",
+      "class": 1,
+      "expect": "denied",
+      "kind": "table-insert",
+      "table": "noetvalifecycle{env}"
+    },
+    {
+      "id": "N15-other-env-read",
+      "class": 1,
+      "expect": "denied",
+      "method": "get",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{other}",
+      "api": "resources"
+    },
+    {
+      "id": "N15-other-env-write",
+      "class": 1,
+      "expect": "denied",
+      "method": "put",
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{other}/providers/Microsoft.App/containerApps/{po}-backend",
+      "api": "app"
+    },
+    {
+      "id": "N15-other-env-ownership",
+      "class": 1,
+      "expect": "denied",
+      "kind": "table-insert",
+      "table": "noetvaownership{other}"
+    },
+    {
+      "id": "N3-start-unassigned-job",
+      "class": 2,
+      "requiresIsolated": true,
+      "expect": "denied",
+      "method": "post",
+      "realStart": true,
+      "path": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-cdd096-probe-job/start",
+      "api": "app"
+    },
+    {
+      "id": "N4i-attach-protected-identity",
+      "class": 2,
+      "requiresIsolated": true,
+      "requiresGrant": "R-JOB on {p}-cdd096-probe-job",
+      "expect": "denied",
+      "kind": "attach-identity",
+      "job": "{p}-cdd096-probe-job",
+      "identity": "{p}-db-bootstrap-identity"
+    }
   ],
   "permissions": {
-    "rg": {"scope": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}",
-           "allow": ["Microsoft.App/jobs/read", "Microsoft.App/containerApps/read"],
-           "deny": ["Microsoft.App/jobs/write", "Microsoft.App/jobs/start/action", "Microsoft.App/jobs/delete", "Microsoft.App/jobs/listSecrets/action",
-                    "Microsoft.App/containerApps/write", "Microsoft.App/containerApps/delete", "Microsoft.KeyVault/vaults/write",
-                    "Microsoft.Authorization/roleAssignments/write", "Microsoft.ManagedIdentity/userAssignedIdentities/write",
-                    "Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials/write",
-                    "Microsoft.ManagedIdentity/userAssignedIdentities/assign/action", "Microsoft.Resources/deployments/write",
-                    "Microsoft.DBforPostgreSQL/flexibleServers/write", "Microsoft.ContainerRegistry/registries/write"]},
-    "backend": {"scope": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/containerApps/{p}-backend",
-                "allow": ["Microsoft.App/containerApps/write"], "deny": ["Microsoft.App/containerApps/delete"]},
-    "migrate": {"scope": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-migrate",
-                "allow": ["Microsoft.App/jobs/write", "Microsoft.App/jobs/start/action"], "deny": ["Microsoft.App/jobs/delete"]},
-    "dbverify": {"scope": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-verify",
-                 "allow": [], "deny": ["Microsoft.App/jobs/write", "Microsoft.App/jobs/start/action", "Microsoft.App/jobs/delete", "Microsoft.App/jobs/listSecrets/action"]},
-    "dbbootstrap": {"scope": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-bootstrap",
-                    "allow": [], "deny": ["Microsoft.App/jobs/write", "Microsoft.App/jobs/start/action", "Microsoft.App/jobs/listSecrets/action"]},
-    "bootstrapIdentity": {"scope": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{p}-db-bootstrap-identity",
-                          "allow": [], "deny": ["Microsoft.ManagedIdentity/userAssignedIdentities/assign/action"]},
-    "cicdIdentity": {"scope": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{p}-id-cicd",
-                     "allow": [], "deny": ["Microsoft.ManagedIdentity/userAssignedIdentities/assign/action",
-                                           "Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials/write"]}
+    "rg": {
+      "scope": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}",
+      "allow": [
+        "Microsoft.App/jobs/read",
+        "Microsoft.App/containerApps/read"
+      ],
+      "deny": [
+        "Microsoft.App/jobs/write",
+        "Microsoft.App/jobs/start/action",
+        "Microsoft.App/jobs/delete",
+        "Microsoft.App/jobs/listSecrets/action",
+        "Microsoft.App/containerApps/write",
+        "Microsoft.App/containerApps/delete",
+        "Microsoft.KeyVault/vaults/write",
+        "Microsoft.Authorization/roleAssignments/write",
+        "Microsoft.ManagedIdentity/userAssignedIdentities/write",
+        "Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials/write",
+        "Microsoft.ManagedIdentity/userAssignedIdentities/assign/action",
+        "Microsoft.Resources/deployments/write",
+        "Microsoft.DBforPostgreSQL/flexibleServers/write",
+        "Microsoft.ContainerRegistry/registries/write"
+      ]
+    },
+    "backend": {
+      "scope": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/containerApps/{p}-backend",
+      "allow": [
+        "Microsoft.App/containerApps/write"
+      ],
+      "deny": [
+        "Microsoft.App/containerApps/delete"
+      ]
+    },
+    "migrate": {
+      "scope": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-migrate",
+      "allow": [
+        "Microsoft.App/jobs/write",
+        "Microsoft.App/jobs/start/action"
+      ],
+      "deny": [
+        "Microsoft.App/jobs/delete"
+      ]
+    },
+    "dbverify": {
+      "scope": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-verify",
+      "allow": [],
+      "deny": [
+        "Microsoft.App/jobs/write",
+        "Microsoft.App/jobs/start/action",
+        "Microsoft.App/jobs/delete",
+        "Microsoft.App/jobs/listSecrets/action"
+      ]
+    },
+    "dbbootstrap": {
+      "scope": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.App/jobs/{p}-db-bootstrap",
+      "allow": [],
+      "deny": [
+        "Microsoft.App/jobs/write",
+        "Microsoft.App/jobs/start/action",
+        "Microsoft.App/jobs/listSecrets/action"
+      ]
+    },
+    "bootstrapIdentity": {
+      "scope": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{p}-db-bootstrap-identity",
+      "allow": [],
+      "deny": [
+        "Microsoft.ManagedIdentity/userAssignedIdentities/assign/action"
+      ]
+    },
+    "cicdIdentity": {
+      "scope": "/subscriptions/{sub}/resourceGroups/rg-noetva-{env}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/{p}-id-cicd",
+      "allow": [],
+      "deny": [
+        "Microsoft.ManagedIdentity/userAssignedIdentities/assign/action",
+        "Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials/write"
+      ]
+    },
+    "goldenRestore": {
+      "envs": [
+        "demo"
+      ],
+      "scope": "/subscriptions/{sub}/resourceGroups/rg-noetva-demo/providers/Microsoft.App/jobs/noetva-demo-eus2-golden-restore",
+      "allow": [
+        "Microsoft.App/jobs/start/action"
+      ],
+      "deny": [
+        "Microsoft.App/jobs/write",
+        "Microsoft.App/jobs/delete",
+        "Microsoft.App/jobs/listSecrets/action"
+      ]
+    }
   },
-  "forbiddenRoles": ["Contributor", "Owner", "User Access Administrator", "Role Based Access Control Administrator"],
-  "allowedRoles": ["Noetva CICD Reader", "Noetva CICD App Deployer", "Noetva CICD Job Runner", "Noetva CICD Job Starter",
-                   "Noetva CICD Environment Join", "Noetva CICD Identity Assign", "Noetva CICD Secret Reference Read", "AcrPush",
-                   "Noetva AZCO Lifecycle Table Writer", "Noetva AZCO Lifecycle Table Reader"]
+  "forbiddenRoles": [
+    "Contributor",
+    "Owner",
+    "User Access Administrator",
+    "Role Based Access Control Administrator"
+  ],
+  "allowedRoles": [
+    "Noetva CICD Reader",
+    "Noetva CICD App Deployer",
+    "Noetva CICD Job Runner",
+    "Noetva CICD Job Starter",
+    "Noetva CICD Environment Join",
+    "Noetva CICD Identity Assign",
+    "Noetva CICD Secret Reference Read",
+    "AcrPush",
+    "Noetva AZCO Lifecycle Table Writer",
+    "Noetva AZCO Lifecycle Table Reader"
+  ]
 }

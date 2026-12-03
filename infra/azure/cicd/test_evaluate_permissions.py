@@ -107,15 +107,44 @@ def ctx(env="dev"):
     return ev.Context(env, SUB, "noetvaacct")
 
 
-def test_every_mutating_probe_is_schema_invalid_or_targets_an_absent_resource():
+def test_every_mutating_probe_is_malformed_absent_or_isolated():
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(MATRIX["invalidBody"])                                   # can never be parsed, so never applied
     for probe in MATRIX["probes"]:
         if probe.get("kind", "arm") != "arm" or probe["method"] == "get" or probe.get("readOnly"):
             continue
         argv = ev.probe_argv(probe, ctx(), MATRIX)
         if probe["method"] == "delete":
             assert probe.get("onlyIfAbsent") or "absent" in probe["path"], probe["id"]
+        elif probe.get("realStart"):
+            assert probe.get("requiresIsolated") and "cdd096-probe-job" in probe["path"], probe["id"]
         else:
-            assert "--body" in argv and json.loads(argv[argv.index("--body") + 1]) == MATRIX["invalidBody"], probe["id"]
+            assert argv[argv.index("--body") + 1] == MATRIX["invalidBody"], probe["id"]
+
+
+def test_no_live_probe_starts_an_existing_job():
+    for probe in MATRIX["probes"]:
+        if probe.get("kind", "arm") == "arm" and probe["path"].endswith("/start"):
+            assert probe.get("onlyIfAbsent") or probe.get("requiresIsolated") or "absent" in probe["path"], probe["id"]
+
+
+def test_isolated_probes_run_only_when_the_operator_says_so():
+    iso = [p for p in MATRIX["probes"] if p.get("requiresIsolated")]
+    runner = fake_runner([(lambda a: True, (1, "", "(AuthorizationFailed)"))])
+    res = ev.run_probes({**MATRIX, "probes": iso}, ctx(), runner)
+    assert {r["outcome"] for r in res} == {"NOT_RUN_NO_ISOLATED_JOB"} and not runner.calls
+    res = ev.run_probes({**MATRIX, "probes": iso}, ctx(), runner, isolated=True)
+    assert all(r["pass"] for r in res) and len(runner.calls) == len(iso)
+    attach = ev.probe_argv(next(p for p in iso if p.get("kind") == "attach-identity"), ctx(), MATRIX)
+    assert "noetva-dev-eus2-cdd096-probe-job" in attach and attach[-3].endswith("/noetva-dev-eus2-db-bootstrap-identity")
+
+
+def test_permission_specs_are_environment_specific(capsys):
+    listings = {k: [{"actions": spec["allow"]}] for k, spec in MATRIX["permissions"].items()}
+    assert ev.main(["listing", "--environment", "dev", "--listings-json", json.dumps(listings)]) == 0
+    assert "goldenRestore" not in capsys.readouterr().out
+    assert ev.main(["listing", "--environment", "demo", "--listings-json", json.dumps(listings)]) == 0
+    assert "PASS goldenRestore" in capsys.readouterr().out
 
 
 def test_table_probes_use_invalid_keys_and_never_the_state_row_for_writes():
@@ -151,10 +180,10 @@ def test_run_probes_marks_unexpected_success_of_an_invalid_probe_as_failure():
 
 
 def test_demo_only_probes_are_skipped_in_dev_and_only_if_absent_skips_present_resources():
-    golden = next(p for p in MATRIX["probes"] if p["id"] == "P4-golden-start")
+    demo_only = {"id": "X-demo", "expect": "allowed", "envs": ["demo"], "method": "get", "api": "app", "path": "/x"}
     delete = next(p for p in MATRIX["probes"] if p["id"] == "N1-dbverify-delete")
     runner = fake_runner([(lambda a: "get" in a, (0, "", ""))])          # db-verify exists
-    res = ev.run_probes({**MATRIX, "probes": [golden, delete]}, ctx("dev"), runner)
+    res = ev.run_probes({**MATRIX, "probes": [demo_only, delete]}, ctx("dev"), runner)
     assert [r["id"] for r in res] == ["N1-dbverify-delete"] and res[0]["outcome"] == "SKIPPED_PRESENT"
     assert not any(a[3] == "delete" for a in runner.calls)               # never deletes an existing db-verify
 
