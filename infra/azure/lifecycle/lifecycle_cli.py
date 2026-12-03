@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 
 import ownership as own
 from lifecycle_controller import (
+    INTEGRITY_FAILURE_VERDICTS,
     AbandonedAction,
     AdoptionEvidence,
     FingerprintVerdict,
@@ -32,6 +33,9 @@ from lifecycle_controller import (
     Uninitialized,
     abandoned_operation_action,
     apply_transition,
+    guard_fingerprint_transition,
+    integrity_unresolved,
+    stop_mode,
     baseline_allowed,
     can_extend,
     classify_postgres,
@@ -109,9 +113,15 @@ def _load(raw: str | None) -> dict:
 def cmd_apply_transition(a) -> dict:
     row = row_from_entity(a.environment, _load(a.current_row_json))
     _require_ownership(a)
-    new = apply_transition(row, LifecycleState(a.target), expected_etag=row.etag, new_etag="pending", actor=a.actor,
+    target = LifecycleState(a.target)
+    guard_fingerprint_transition(row, target, operation_id=a.operation_id, records_fingerprint=bool(a.fingerprint_evidence_json),
+                                 baseline_origin=a.baseline_origin)
+    new = apply_transition(row, target, expected_etag=row.etag, new_etag="pending", actor=a.actor,
                            now=_now(), workflow_run_id=a.workflow_run_id, error=a.error)
     updates: dict = {"operation_id": a.operation_id, "last_operation_kind": a.operation_kind}
+    if target in (LifecycleState.START_REQUESTED, LifecycleState.DORMANT):
+        # A new Start must re-verify; a DORMANT row has consumed (or never had) its verified chain.
+        updates["data_verified_operation_id"] = None
     if a.ttl_expires_at:
         updates["ttl_expires_at"] = parse_timestamp(a.ttl_expires_at)
     if a.target == LifecycleState.DORMANT.value:
@@ -127,7 +137,7 @@ def cmd_apply_transition(a) -> dict:
         updates["verify_execution_name"] = a.verify_execution_name
     elif a.target in (LifecycleState.START_REQUESTED.value, LifecycleState.DRAIN_REQUESTED.value):
         updates["verify_execution_name"] = None
-    new = replace(new, **{k: v for k, v in updates.items() if v is not None or k.startswith(("pg_monitor", "ttl", "verify_execution", "pg_stopped", "db_auto"))})
+    new = replace(new, **{k: v for k, v in updates.items() if v is not None or k.startswith(("pg_monitor", "ttl", "verify_execution", "pg_stopped", "db_auto", "data_verified"))})
     return {"entity": row_to_entity(new), "etag": row.etag}
 
 
@@ -238,8 +248,76 @@ def cmd_evaluate_ready(a) -> dict:
     return {"ready": True}
 
 
+def _observed_fingerprint(evidence: dict, verify_image: str | None) -> dict:
+    return {"contentFingerprint": evidence.get("contentFingerprint"), "schemaFingerprint": evidence.get("schemaFingerprint"),
+            "specVersion": evidence.get("specVersion"), "serverVersionNum": (evidence.get("runtimeMetadata") or {}).get("serverVersionNum"),
+            "verifyImage": verify_image}
+
+
+def _trusted_fingerprint(row: LifecycleRow) -> dict | None:
+    if not row.content_fingerprint:
+        return None
+    return {"contentFingerprint": row.content_fingerprint, "schemaFingerprint": row.schema_fingerprint,
+            "specVersion": row.fingerprint_spec_version, "serverVersionNum": row.fingerprint_server_version_num,
+            "verifyImage": row.fingerprint_verify_image}
+
+
+def cmd_record_start_verification(a) -> dict:
+    """F9: the Start's data verification is PERSISTED in one ETag-conditional
+    write. PASS marks THIS operation's data chain verified (the only way apps
+    may start). A content/schema mismatch or a governed-reconciliation verdict
+    records FAILED_START with the observed evidence while the LAST TRUSTED
+    fingerprint is left untouched; nothing may later convert it into trust."""
+    row = row_from_entity(a.environment, _load(a.current_row_json))
+    _require_ownership(a)
+    if row.state != LifecycleState.STARTING_VERIFYING_DATA or row.operation_id != a.operation_id:
+        raise TransitionRefused("start verification is recorded only by the owning operation in STARTING_VERIFYING_DATA")
+    if integrity_unresolved(row):
+        raise TransitionRefused(f"unresolved {row.integrity_failure_verdict}")
+    evidence = json.loads(a.evidence_json)
+    if evidence.get("status") != "PASS":
+        raise TransitionRefused("db-verify evidence is not PASS: " + ",".join(evidence.get("reasons", [])))
+    verdict = compare_fingerprints(_trusted_fingerprint(row), _observed_fingerprint(evidence, a.verify_image))
+    now = _now()
+    if verdict is FingerprintVerdict.PASS:
+        new = replace(row, data_verified_operation_id=a.operation_id, last_actor=a.actor,
+                      last_workflow_run_id=a.workflow_run_id or row.last_workflow_run_id)
+    elif verdict.value in INTEGRITY_FAILURE_VERDICTS:
+        new = apply_transition(row, LifecycleState.FAILED_START, expected_etag=row.etag, new_etag="pending", actor=a.actor,
+                               now=now, workflow_run_id=a.workflow_run_id, error=verdict.value)
+        new = replace(new, data_verified_operation_id=None, integrity_failure_at=now, integrity_failure_verdict=verdict.value,
+                      integrity_failure_operation_id=a.operation_id,
+                      integrity_observed_content_fingerprint=evidence.get("contentFingerprint"),
+                      integrity_observed_schema_fingerprint=evidence.get("schemaFingerprint"),
+                      integrity_observed_execution_name=evidence.get("executionName"))
+    else:  # NO_BASELINE: not an integrity failure; Baseline is still required.
+        raise TransitionRefused(verdict.value)
+    return {"entity": row_to_entity(new), "etag": row.etag, "verdict": verdict.value}
+
+
+def cmd_stop_mode(a) -> dict:
+    return {"mode": stop_mode(row_from_entity(a.environment, _load(a.current_row_json))).value}
+
+
+def cmd_contract_digest(a) -> dict:
+    """F3: the authorized update contract of an app/job = its image plus a
+    digest of the rest of its template (revisionSuffix excluded), so a
+    reconciliation or read-back detects ANY other configuration change."""
+    resource = json.loads(a.resource_json)
+    template = json.loads(json.dumps((resource.get("properties") or {}).get("template") or {}))
+    containers = template.get("containers") or []
+    image = containers[0].get("image") if containers else None
+    if containers:
+        containers[0].pop("image", None)
+    template.pop("revisionSuffix", None)
+    digest = hashlib.sha256(json.dumps(template, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return {"image": image, "templateSha256": digest, "provisioningState": (resource.get("properties") or {}).get("provisioningState")}
+
+
 def cmd_compare_fingerprint(a) -> dict:
     row = row_from_entity(a.environment, _load(a.current_row_json))
+    if integrity_unresolved(row):
+        raise TransitionRefused(f"unresolved {row.integrity_failure_verdict}")
     evidence = json.loads(a.evidence_json)
     if evidence.get("status") != "PASS":
         raise TransitionRefused("db-verify evidence is not PASS: " + ",".join(evidence.get("reasons", [])))
@@ -274,7 +352,7 @@ def cmd_sweep_decision(a) -> dict:
 def cmd_baseline_allowed(a) -> dict:
     row = row_from_entity(a.environment, _load(a.current_row_json))
     if not baseline_allowed(row):
-        raise TransitionRefused("BASELINE only from DORMANT with no recorded fingerprint")
+        raise TransitionRefused("BASELINE only from DORMANT or FAILED_BASELINE with no trusted fingerprint and no integrity failure")
     return {"allowed": True}
 
 
@@ -499,6 +577,11 @@ def build_parser() -> argparse.ArgumentParser:
     add("evaluate-stop", cmd_evaluate_stop, env, row, "--migration-executions-json", "--deploy-runs-json")
     add("evaluate-ready", cmd_evaluate_ready, ("--evidence-json", {"required": True}), ("--environment", {"default": "dev"}),
         ("--current-row-json", {"default": None}), "--operation-id")
+    add("record-start-verification", cmd_record_start_verification, env, row, ownrow, ("--evidence-json", {"required": True}),
+        ("--verify-image", {"required": True}), ("--actor", {"required": True}), ("--operation-id", {"required": True}),
+        ("--fencing-token", {"required": True}), "--workflow-run-id")
+    add("stop-mode", cmd_stop_mode, env, row)
+    add("contract-digest", cmd_contract_digest, ("--resource-json", {"required": True}))
     add("compare-fingerprint", cmd_compare_fingerprint, env, row, ("--evidence-json", {"required": True}), ("--verify-image", {"required": True}))
     add("classify-postgres", cmd_classify_postgres, env, row, "--postgres-state")
     add("contract-sha256", lambda a: {"contractSha256": contract_sha256(canonical_contract(json.loads(a.job_json)))}, ("--job-json", {"required": True}))

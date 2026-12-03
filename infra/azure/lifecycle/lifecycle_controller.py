@@ -118,6 +118,22 @@ class LifecycleRow:
     baseline_origin: str | None = None
     verify_execution_name: str | None = None
     adoption_evidence_sha256: str | None = None
+    # F9 trusted-fingerprint protection (CDD-095 s.13, "no waiver"). The
+    # content/schema fingerprint fields above are the LAST TRUSTED values.
+    # data_verified_operation_id: the Start operation whose db-verify evidence
+    # EQUALLED the trusted fingerprint; only such a verified chain (apps ran
+    # legitimately afterwards) may checkpoint a new trusted fingerprint at Stop.
+    data_verified_operation_id: str | None = None
+    # An unresolved integrity failure (DATA_FINGERPRINT_MISMATCH or
+    # STOP_FOR_GOVERNED_RECONCILIATION). Never cleared by any I1 path: it
+    # survives retries, transitions, recovery and restarts, and is resolved
+    # only by a separately authorized governed reconciliation.
+    integrity_failure_at: datetime | None = None
+    integrity_failure_verdict: str | None = None
+    integrity_failure_operation_id: str | None = None
+    integrity_observed_content_fingerprint: str | None = None
+    integrity_observed_schema_fingerprint: str | None = None
+    integrity_observed_execution_name: str | None = None
 
 
 def validate_environment(environment: str) -> None:
@@ -331,7 +347,75 @@ def evaluate_adoption(e: AdoptionEvidence) -> list[str]:
 
 
 def baseline_allowed(row: LifecycleRow) -> bool:
-    return row.state == LifecycleState.DORMANT and not row.content_fingerprint
+    """First fingerprint of an adopted environment (or its retry after
+    FAILED_BASELINE); never over a trusted fingerprint or an integrity failure."""
+    return (row.state in (LifecycleState.DORMANT, LifecycleState.FAILED_BASELINE)
+            and not row.content_fingerprint and not integrity_unresolved(row))
+
+
+# ---- F9: trusted fingerprint protection (CDD-095 s.13 / s.13.9) ------------------
+
+INTEGRITY_FAILURE_VERDICTS = frozenset({"DATA_FINGERPRINT_MISMATCH", "STOP_FOR_GOVERNED_RECONCILIATION"})
+
+
+def integrity_unresolved(row: LifecycleRow) -> bool:
+    return row.integrity_failure_at is not None
+
+
+class StopMode(str, Enum):
+    # Verified chain (READY/IN_USE, or a FAILED_* after a verified Start):
+    # fingerprint the live database and record it as the new trusted value.
+    CHECKPOINT = "CHECKPOINT"
+    # Unverified chain (a Start failed before its data was verified): stop
+    # safely, keep the last trusted fingerprint, never re-fingerprint.
+    NO_CHECKPOINT = "NO_CHECKPOINT"
+    # Unresolved integrity failure: cost-safe shutdown only (apps and
+    # PostgreSQL stopped), the FAILED_* state and all evidence preserved.
+    INTEGRITY_SHUTDOWN = "INTEGRITY_SHUTDOWN"
+
+
+def stop_mode(row: LifecycleRow) -> StopMode:
+    if integrity_unresolved(row):
+        return StopMode.INTEGRITY_SHUTDOWN
+    return StopMode.CHECKPOINT if row.data_verified_operation_id else StopMode.NO_CHECKPOINT
+
+
+def guard_fingerprint_transition(row: LifecycleRow, target: LifecycleState, *, operation_id: str | None,
+                                 records_fingerprint: bool, baseline_origin: str | None) -> None:
+    """The ONLY rules under which a trusted fingerprint may be written, and
+    the transitions an unresolved integrity failure blocks. Raises on refusal."""
+    held = integrity_unresolved(row)
+    if held and target in (LifecycleState.START_REQUESTED, LifecycleState.BASELINE_REQUESTED, LifecycleState.READY,
+                           LifecycleState.DRAIN_REQUESTED, LifecycleState.STARTING_APPLICATION):
+        raise TransitionRefused(f"unresolved {row.integrity_failure_verdict}: {target.value} refused until governed reconciliation")
+    if target == LifecycleState.START_REQUESTED and row.data_verified_operation_id:
+        # Apps ran after a verified Start: their legitimate changes must be
+        # checkpointed by a Stop first, or the next Start would compare them
+        # with the older trusted fingerprint (a false integrity failure).
+        raise TransitionRefused("a verified data chain must be checkpointed by Stop before a new Start")
+    if target == LifecycleState.BASELINE_REQUESTED and not baseline_allowed(row):
+        raise TransitionRefused("BASELINE only from DORMANT or FAILED_BASELINE with no trusted fingerprint and no integrity failure")
+    if target == LifecycleState.STARTING_APPLICATION and (not operation_id or row.data_verified_operation_id != operation_id):
+        raise TransitionRefused("apps may start only after THIS operation's data verification equalled the trusted fingerprint")
+    if target == LifecycleState.READY and (not operation_id or row.data_verified_operation_id != operation_id):
+        raise TransitionRefused("READY requires THIS operation's verified data chain")
+    if records_fingerprint:
+        if held:
+            raise TransitionRefused("refusing to record a fingerprint over an unresolved integrity failure")
+        if target != LifecycleState.DORMANT:
+            raise TransitionRefused("a fingerprint is recorded only on the transition to DORMANT")
+        if row.state == LifecycleState.BASELINE_VERIFYING_DATA:
+            if row.content_fingerprint or baseline_origin != "ADOPTED_MANUAL":
+                raise TransitionRefused("a baseline is recorded only for an adopted environment with no trusted fingerprint")
+        elif row.state == LifecycleState.STOPPING_DATABASE:
+            if not row.data_verified_operation_id or baseline_origin not in (None, "STOP"):
+                raise TransitionRefused("a Stop checkpoint requires a verified data chain")
+        else:
+            raise TransitionRefused(f"no fingerprint may be recorded from {row.state.value}")
+    elif target == LifecycleState.DORMANT and row.state == LifecycleState.STOPPING_DATABASE and row.data_verified_operation_id:
+        raise TransitionRefused("a verified data chain must record its Stop checkpoint")
+    elif target == LifecycleState.DORMANT and row.state == LifecycleState.BASELINE_VERIFYING_DATA:
+        raise TransitionRefused("a baseline must record its fingerprint")
 
 
 # ---- nightly sweep (L-14) -----------------------------------------------------
@@ -397,6 +481,7 @@ def classify_postgres(row: LifecycleRow, postgres_state: str | None, now: dateti
 class AbandonedAction(str, Enum):
     NONE = "NONE"
     CONTAIN = "CONTAIN"
+    RELEASE_AND_MONITOR = "RELEASE_AND_MONITOR"
     ALERT_UNRESOLVED_INTENT = "ALERT_UNRESOLVED_INTENT"
     ALERT_STEADY_ENVIRONMENT = "ALERT_STEADY_ENVIRONMENT"
     ALERT_STOP_RECOVERY = "ALERT_STOP_RECOVERY"
@@ -417,6 +502,11 @@ def abandoned_operation_action(state: LifecycleState, *, deadline_passed: bool, 
         return AbandonedAction.NONE
     if intent_unresolved:
         return AbandonedAction.ALERT_UNRESOLVED_INTENT
+    if state == LifecycleState.DORMANT:
+        # The operation reached DORMANT; only its release was lost. Releasing
+        # it (run proven completed, no intent) changes no resource and keeps
+        # the PostgreSQL auto-restart protection working.
+        return AbandonedAction.RELEASE_AND_MONITOR
     if state in STEADY_STATES:
         return AbandonedAction.ALERT_STEADY_ENVIRONMENT
     if state in STOP_FAMILY:

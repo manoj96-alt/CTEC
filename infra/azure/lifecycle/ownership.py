@@ -26,6 +26,7 @@ operations; this protocol cannot make it do so (section 12.5).
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import Enum
@@ -327,16 +328,25 @@ def reconcile_outcome(pending: PendingMutation, e: ReconcileEvidence, now: datet
             return Verdict.NOT_APPLIED, f"{field}={value}"
         return Verdict.AMBIGUOUS, f"{field}={value!r} is neither the applied nor the prior terminal state"
     if kind in UPDATE_KINDS:
+        # F3: the authorized contract is "template unchanged except the image".
+        # expected/prior are {"image", "templateSha256"} recorded before issue.
+        try:
+            exp, pri = json.loads(pending.expected or ""), json.loads(pending.prior or "")
+        except ValueError:
+            return Verdict.AMBIGUOUS, "intent lacks a parseable expected/prior contract"
+        if not (isinstance(exp, dict) and isinstance(pri, dict) and exp.get("image") and pri.get("image")
+                and exp.get("templateSha256") and exp.get("templateSha256") == pri.get("templateSha256")):
+            return Verdict.AMBIGUOUS, "intent lacks a complete expected/prior contract"
         state, image = obs.get("provisioningState"), obs.get("image")
         if state not in TERMINAL_PROVISIONING:
             return Verdict.AMBIGUOUS, f"provisioningState={state!r} is not terminal"
-        if not pending.expected or not pending.prior:
-            return Verdict.AMBIGUOUS, "intent lacks the expected/prior configuration"
-        if image == pending.expected and state == "Succeeded":
-            return Verdict.APPLIED, f"image matches the intended configuration ({state})"
-        if image == pending.prior:
-            return Verdict.NOT_APPLIED, f"image still matches the prior configuration ({state})"
-        return Verdict.AMBIGUOUS, "configuration matches neither the intended nor the prior state"
+        if obs.get("templateSha256") != exp["templateSha256"]:
+            return Verdict.AMBIGUOUS, "configuration other than the image differs from the recorded contract"
+        if image == exp["image"] and state == "Succeeded":
+            return Verdict.APPLIED, f"contract matches the intended configuration ({state})"
+        if image == pri["image"]:
+            return Verdict.NOT_APPLIED, f"contract still matches the prior configuration ({state})"
+        return Verdict.AMBIGUOUS, "configuration matches neither the intended nor the prior contract"
     if kind in JOB_START_KINDS:
         executions = obs.get("executions")
         if not isinstance(executions, list):

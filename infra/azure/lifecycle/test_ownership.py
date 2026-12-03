@@ -4,6 +4,7 @@ ETag/compare-and-swap store; never Azure. Real Azure behaviour (and the
 absence of Azure-side fencing) is a V4 runtime obligation."""
 
 import itertools
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -200,16 +201,28 @@ def test_state_kinds_are_operation_specific(kind, obs, verdict):
 
 
 @pytest.mark.parametrize("kind", ["app_update", "job_update"])
-def test_update_reconciliation_compares_configuration_not_only_provisioning(kind):
-    p = pend(kind, expected="img@sha256:new", prior="img@sha256:old")
-    assert reconcile_outcome(p, ev({"image": "img@sha256:new", "provisioningState": "Succeeded"}), NOW)[0] is Verdict.APPLIED
-    assert reconcile_outcome(p, ev({"image": "img@sha256:old", "provisioningState": "Succeeded"}), NOW)[0] is Verdict.NOT_APPLIED
-    assert reconcile_outcome(p, ev({"image": "img@sha256:old", "provisioningState": "Failed"}), NOW)[0] is Verdict.NOT_APPLIED
+def test_update_reconciliation_compares_the_complete_contract(kind):
+    exp = json.dumps({"image": "img@sha256:new", "templateSha256": "t1"})
+    pri = json.dumps({"image": "img@sha256:old", "templateSha256": "t1"})
+    p = pend(kind, expected=exp, prior=pri)
+
+    def obs(image, state, template="t1"):
+        return ev({"image": image, "provisioningState": state, "templateSha256": template})
+    assert reconcile_outcome(p, obs("img@sha256:new", "Succeeded"), NOW)[0] is Verdict.APPLIED
+    assert reconcile_outcome(p, obs("img@sha256:old", "Succeeded"), NOW)[0] is Verdict.NOT_APPLIED
+    assert reconcile_outcome(p, obs("img@sha256:old", "Failed"), NOW)[0] is Verdict.NOT_APPLIED
     # terminal provisioning alone is insufficient
-    assert reconcile_outcome(p, ev({"image": "img@sha256:other", "provisioningState": "Succeeded"}), NOW)[0] is Verdict.AMBIGUOUS
-    assert reconcile_outcome(p, ev({"image": "img@sha256:new", "provisioningState": "Updating"}), NOW)[0] is Verdict.AMBIGUOUS
-    assert reconcile_outcome(p, ev({"image": "img@sha256:new", "provisioningState": "Failed"}), NOW)[0] is Verdict.AMBIGUOUS
-    assert reconcile_outcome(pend(kind), ev({"image": "x", "provisioningState": "Succeeded"}), NOW)[0] is Verdict.AMBIGUOUS
+    assert reconcile_outcome(p, obs("img@sha256:other", "Succeeded"), NOW)[0] is Verdict.AMBIGUOUS
+    assert reconcile_outcome(p, obs("img@sha256:new", "Updating"), NOW)[0] is Verdict.AMBIGUOUS
+    assert reconcile_outcome(p, obs("img@sha256:new", "Failed"), NOW)[0] is Verdict.AMBIGUOUS
+    # residual F3: ANY other configuration change keeps the outcome unknown, for either image
+    assert reconcile_outcome(p, obs("img@sha256:new", "Succeeded", "t2"), NOW)[0] is Verdict.AMBIGUOUS
+    assert reconcile_outcome(p, obs("img@sha256:old", "Succeeded", "t2"), NOW)[0] is Verdict.AMBIGUOUS
+    assert reconcile_outcome(p, obs("img@sha256:new", "Succeeded", None), NOW)[0] is Verdict.AMBIGUOUS
+    # incomplete or inconsistent contracts are never adjudicated
+    for e2, p2 in ((None, None), ("img@sha256:new", "img@sha256:old"), (exp, json.dumps({"image": "img@sha256:old", "templateSha256": "t9"})),
+                   (json.dumps({"image": "img@sha256:new"}), pri)):
+        assert reconcile_outcome(pend(kind, expected=e2, prior=p2), obs("img@sha256:new", "Succeeded"), NOW)[0] is Verdict.AMBIGUOUS
 
 
 def ex(name, status, minutes_after_intent):

@@ -277,9 +277,15 @@ def test_monitor_failed_states_unknown_state_and_ok_paths():
 from lifecycle_controller import AbandonedAction, abandoned_operation_action  # noqa: E402
 
 
-@pytest.mark.parametrize("state", [S.READY, S.IN_USE, S.DORMANT])
-def test_abandoned_operation_on_a_steady_environment_only_alerts(state):
+@pytest.mark.parametrize("state", [S.READY, S.IN_USE])
+def test_abandoned_operation_on_an_active_environment_only_alerts(state):
     assert abandoned_operation_action(state, deadline_passed=True, intent_unresolved=False) is AbandonedAction.ALERT_STEADY_ENVIRONMENT
+
+
+def test_abandoned_ownership_on_dormant_is_released_so_restart_monitoring_continues():
+    # residual F5: the operation reached DORMANT; only its release was lost
+    assert abandoned_operation_action(S.DORMANT, deadline_passed=True, intent_unresolved=False) is AbandonedAction.RELEASE_AND_MONITOR
+    assert abandoned_operation_action(S.DORMANT, deadline_passed=True, intent_unresolved=True) is AbandonedAction.ALERT_UNRESOLVED_INTENT
 
 
 @pytest.mark.parametrize("state", [S.DRAIN_REQUESTED, S.STOPPING_APPLICATION, S.STOPPING_VERIFYING_DATA, S.STOPPING_DATABASE])
@@ -326,3 +332,160 @@ def test_start_correlation_accepts_only_this_executions_correlated_executor_star
 ])
 def test_start_correlation_rejects_missing_ambiguous_or_conflicting_evidence(activity, corr):
     assert evaluate_start_correlation(activity, job_id=JOB, correlation_id=corr, executor_principal_id=EXEC)
+
+
+# ---- F9: trusted fingerprint protection (CDD-095 s.13 "no waiver") ------------------
+
+import json  # noqa: E402
+from dataclasses import replace as _replace  # noqa: E402
+
+import lifecycle_cli  # noqa: E402
+import ownership as own  # noqa: E402
+from lifecycle_controller import StopMode, guard_fingerprint_transition, integrity_unresolved, stop_mode  # noqa: E402
+
+FP_A, FP_B = "a" * 64, "b" * 64
+
+
+def trusted(state=S.DORMANT, **kw):
+    return LifecycleRow(environment="dev", state=state, etag='W/"1"', content_fingerprint=FP_A, schema_fingerprint="s1",
+                        fingerprint_spec_version="1", fingerprint_server_version_num="170004", fingerprint_verify_image="vi", **kw)
+
+
+HELD = dict(integrity_failure_at=datetime(2026, 12, 2, tzinfo=timezone.utc), integrity_failure_verdict="DATA_FINGERPRINT_MISMATCH",
+            integrity_failure_operation_id="op1", integrity_observed_content_fingerprint=FP_B)
+
+
+@pytest.mark.parametrize("target", [S.START_REQUESTED, S.BASELINE_REQUESTED, S.READY, S.DRAIN_REQUESTED, S.STARTING_APPLICATION])
+def test_unresolved_integrity_failure_blocks_every_path_to_trust(target):
+    row = trusted(S.FAILED_START, **HELD)
+    with pytest.raises(TransitionRefused):
+        guard_fingerprint_transition(row, target, operation_id="op1", records_fingerprint=False, baseline_origin=None)
+
+
+@pytest.mark.parametrize("state", list(S))
+def test_no_fingerprint_is_ever_recorded_over_an_integrity_failure(state):
+    with pytest.raises(TransitionRefused):
+        guard_fingerprint_transition(trusted(state, data_verified_operation_id="op1", **HELD), S.DORMANT, operation_id="op1",
+                                     records_fingerprint=True, baseline_origin=None)
+
+
+@pytest.mark.parametrize("state", [s for s in S if s not in (S.STOPPING_DATABASE, S.BASELINE_VERIFYING_DATA)])
+def test_fingerprints_are_written_only_by_the_stop_checkpoint_and_the_baseline(state):
+    with pytest.raises(TransitionRefused):
+        guard_fingerprint_transition(trusted(state, data_verified_operation_id="op1"), S.DORMANT, operation_id="op1",
+                                     records_fingerprint=True, baseline_origin=None)
+
+
+def test_stop_checkpoint_requires_a_verified_chain_and_baseline_requires_no_trusted_fingerprint():
+    ok = trusted(S.STOPPING_DATABASE, data_verified_operation_id="op1")
+    guard_fingerprint_transition(ok, S.DORMANT, operation_id="op2", records_fingerprint=True, baseline_origin=None)
+    with pytest.raises(TransitionRefused):  # unverified chain cannot checkpoint
+        guard_fingerprint_transition(trusted(S.STOPPING_DATABASE), S.DORMANT, operation_id="op2", records_fingerprint=True, baseline_origin=None)
+    with pytest.raises(TransitionRefused):  # a verified chain must checkpoint
+        guard_fingerprint_transition(ok, S.DORMANT, operation_id="op2", records_fingerprint=False, baseline_origin=None)
+    guard_fingerprint_transition(trusted(S.STOPPING_DATABASE), S.DORMANT, operation_id="op2", records_fingerprint=False, baseline_origin=None)
+    adopted = LifecycleRow(environment="dev", state=S.BASELINE_VERIFYING_DATA, etag="e")
+    guard_fingerprint_transition(adopted, S.DORMANT, operation_id="b", records_fingerprint=True, baseline_origin="ADOPTED_MANUAL")
+    with pytest.raises(TransitionRefused):  # Baseline cannot replace a trusted fingerprint
+        guard_fingerprint_transition(trusted(S.BASELINE_VERIFYING_DATA), S.DORMANT, operation_id="b", records_fingerprint=True,
+                                     baseline_origin="ADOPTED_MANUAL")
+    assert not baseline_allowed(trusted()) and not baseline_allowed(_replace(LifecycleRow("dev", S.DORMANT, "e"), **HELD))
+    assert baseline_allowed(LifecycleRow("dev", S.DORMANT, "e"))
+
+
+def test_apps_and_ready_require_this_operations_verified_chain():
+    for target in (S.STARTING_APPLICATION, S.READY):
+        with pytest.raises(TransitionRefused):
+            guard_fingerprint_transition(trusted(data_verified_operation_id="op-old"), target, operation_id="op-new",
+                                         records_fingerprint=False, baseline_origin=None)
+        guard_fingerprint_transition(trusted(data_verified_operation_id="op-new"), target, operation_id="op-new",
+                                     records_fingerprint=False, baseline_origin=None)
+
+
+def test_stop_modes():
+    assert stop_mode(trusted(S.READY, data_verified_operation_id="op1")) is StopMode.CHECKPOINT
+    assert stop_mode(trusted(S.FAILED_START)) is StopMode.NO_CHECKPOINT
+    assert stop_mode(trusted(S.FAILED_START, **HELD)) is StopMode.INTEGRITY_SHUTDOWN
+    assert integrity_unresolved(trusted(**HELD)) and not integrity_unresolved(trusted())
+
+
+def _cli(argv, capsys):
+    rc = lifecycle_cli.main(argv)
+    return rc, json.loads(capsys.readouterr().out)
+
+
+def _owned_start():
+    now = datetime.now(timezone.utc)
+    row = own.acquire(own.Ownership(), operation_id="op1", kind=own.OwnerKind.START, actor="a", run_id="1", run_attempt="1", now=now)
+    return json.dumps(own.to_entity(row) | {"etag": 'W/"1"'})
+
+
+def _evidence(fp, server="170004"):
+    return json.dumps({"status": "PASS", "contentFingerprint": fp, "schemaFingerprint": "s1", "specVersion": "1",
+                       "runtimeMetadata": {"serverVersionNum": server}, "executionName": "exec-x"})
+
+
+def _verify(row, evidence, capsys):
+    entity = lifecycle_cli.row_to_entity(row) | {"etag": row.etag}
+    return _cli(["record-start-verification", "--environment", "dev", "--current-row-json", json.dumps(entity),
+                 "--ownership-row-json", _owned_start(), "--evidence-json", evidence, "--verify-image", "vi",
+                 "--actor", "a", "--operation-id", "op1", "--fencing-token", "1"], capsys)
+
+
+@pytest.mark.parametrize("evidence,verdict", [(_evidence(FP_B), "DATA_FINGERPRINT_MISMATCH"),
+                                              (_evidence(FP_A, server="180001"), "STOP_FOR_GOVERNED_RECONCILIATION")])
+def test_start_verification_failure_preserves_trust_and_records_evidence(evidence, verdict, capsys):
+    rc, out = _verify(trusted(S.STARTING_VERIFYING_DATA, operation_id="op1"), evidence, capsys)
+    e = out["entity"]
+    assert rc == 0 and out["verdict"] == verdict and e["state"] == "FAILED_START"
+    assert e["contentFingerprint"] == FP_A and e["integrityFailureVerdict"] == verdict and e["integrityFailureAt"]
+    assert e["dataVerifiedOperationId"] is None and e["integrityObservedExecutionName"] == "exec-x"
+    assert not any(k for k, v in e.items() if isinstance(v, str) and "SENTINEL" in v)
+
+
+def test_start_verification_pass_marks_only_this_operation_verified(capsys):
+    rc, out = _verify(trusted(S.STARTING_VERIFYING_DATA, operation_id="op1"), _evidence(FP_A), capsys)
+    assert rc == 0 and out["verdict"] == "PASS" and out["entity"]["dataVerifiedOperationId"] == "op1"
+    assert out["entity"]["state"] == "STARTING_VERIFYING_DATA" and out["entity"]["contentFingerprint"] == FP_A
+
+
+@pytest.mark.parametrize("row", [trusted(S.STARTING_VERIFYING_DATA, operation_id="other"), trusted(S.FAILED_START, operation_id="op1"),
+                                 trusted(S.STARTING_VERIFYING_DATA, operation_id="op1", **HELD)])
+def test_start_verification_is_refused_outside_its_owning_step_or_over_a_failure(row, capsys):
+    rc, out = _verify(row, _evidence(FP_A), capsys)
+    assert rc == 1 and "error" in out
+
+
+def test_persisted_failure_survives_every_transition_and_metadata_write(capsys):
+    row = trusted(S.FAILED_START, **HELD)
+    entity = lifecycle_cli.row_to_entity(row) | {"etag": row.etag}
+    rc, out = _cli(["persist-metadata", "--environment", "dev", "--current-row-json", json.dumps(entity), "--actor", "m",
+                    "--pg-restopped", "--pg-monitor-state", ""], capsys)
+    assert rc == 0 and out["entity"]["integrityFailureAt"] and out["entity"]["contentFingerprint"] == FP_A
+    back = lifecycle_cli.row_from_entity("dev", out["entity"] | {"etag": "x"})
+    assert integrity_unresolved(back) and back.integrity_observed_content_fingerprint == FP_B
+
+
+def test_contract_digest_excludes_only_image_and_revision_suffix(capsys):
+    def digest(image, env, suffix):
+        res = {"properties": {"provisioningState": "Succeeded", "template": {"revisionSuffix": suffix,
+               "containers": [{"name": "main", "image": image, "env": env}]}}}
+        return _cli(["contract-digest", "--resource-json", json.dumps(res)], capsys)[1]
+    a, b, c = digest("i1", [], "r1"), digest("i2", [], "r2"), digest("i1", [{"name": "X"}], "r1")
+    assert a["image"] == "i1" and b["image"] == "i2" and a["templateSha256"] == b["templateSha256"]
+    assert a["templateSha256"] != c["templateSha256"]
+
+
+def test_a_verified_failed_start_must_checkpoint_before_a_new_start():
+    with pytest.raises(TransitionRefused):
+        guard_fingerprint_transition(trusted(S.FAILED_START, data_verified_operation_id="op1"), S.START_REQUESTED,
+                                     operation_id="op2", records_fingerprint=False, baseline_origin=None)
+    guard_fingerprint_transition(trusted(S.FAILED_START), S.START_REQUESTED, operation_id="op2", records_fingerprint=False,
+                                 baseline_origin=None)
+
+
+def test_baseline_retry_after_failed_baseline_only_without_trust_or_failure():
+    assert baseline_allowed(LifecycleRow("dev", S.FAILED_BASELINE, "e"))
+    assert not baseline_allowed(_replace(trusted(), state=S.FAILED_BASELINE))
+    assert not baseline_allowed(_replace(LifecycleRow("dev", S.FAILED_BASELINE, "e"), **HELD))
+    assert not baseline_allowed(LifecycleRow("dev", S.FAILED_START, "e"))
