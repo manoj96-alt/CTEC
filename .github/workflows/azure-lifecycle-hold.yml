@@ -1,8 +1,8 @@
 name: Hold Noetva Environment
 
-# Noetva I-R2 Section 19: requires an ABSOLUTE expiration. No permanent
-# hold is representable -- there is no boolean "disable auto-shutdown"
-# input anywhere in this workflow.
+# CDD-095 L-11: a HOLD needs an absolute, timezone-qualified, future UTC
+# timestamp no more than 30 days ahead. An unparseable value is refused here
+# and, if ever stored, is treated as an ACTIVE hold by readers (fail closed).
 on:
   workflow_dispatch:
     inputs:
@@ -10,9 +10,9 @@ on:
         description: "Environment to hold"
         required: true
         type: choice
-        options: [dev, staging, demo]
+        options: [dev, demo]
       holdUntilUtc:
-        description: "Absolute UTC timestamp to hold until, e.g. 2026-09-10T18:00:00Z (REQUIRED, no permanent hold)"
+        description: "Absolute UTC timestamp with timezone, e.g. 2026-12-10T18:00:00Z (max 30 days; no permanent hold)"
         required: true
         type: string
 
@@ -26,39 +26,29 @@ permissions:
 
 env:
   NOETVA_LIFECYCLE_ACTOR: ${{ github.actor }}
-  NOETVA_LIFECYCLE_RUN_ID: ${{ github.run_id }}
 
 jobs:
   hold:
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      HOLD_UNTIL: ${{ inputs.holdUntilUtc }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Azure login (lifecycle identity, OIDC federation)
+      - name: Azure login (environment lifecycle identity)
         uses: azure/login@v2
         with:
-          client-id: ${{ vars.NOETVA_LIFECYCLE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      # Noetva R4-I: holdUntilUtc is already an absolute timestamp (the
-      # workflow input itself, validated below exactly as before -- no
-      # arithmetic to delegate to the controller here) and is now durably
-      # persisted through lifecycle_persist_metadata. HOLD is a
-      # metadata-only update, like Extend: state does not change.
-      - name: Validate the hold expiration is a real, parseable, future timestamp, then persist
-        env:
-          NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      - name: Validate strictly and persist (ETag-conditional)
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
-          now_epoch=$(date -u +%s)
-          hold_epoch=$(date -u -d "${{ inputs.holdUntilUtc }}" +%s)
-          if [ "$hold_epoch" -le "$now_epoch" ]; then
-            echo "::error::holdUntilUtc must be in the future"
-            exit 1
-          fi
-          lifecycle_persist_metadata "${{ inputs.environment }}" "$NOETVA_LIFECYCLE_ACTOR" \
-            --workflow-run-id "$NOETVA_LIFECYCLE_RUN_ID" --hold-until "${{ inputs.holdUntilUtc }}"
-          echo "::notice::Hold placed on ${{ inputs.environment }} until ${{ inputs.holdUntilUtc }}. The hold naturally ceases to suppress shutdown once this passes -- no cleanup action is needed."
+          lifecycle_require_env "$ENV_NAME"
+          lifecycle_metadata "$ENV_NAME" --hold-until "$HOLD_UNTIL"
+          echo "::notice::Hold placed until $HOLD_UNTIL; it lapses automatically."

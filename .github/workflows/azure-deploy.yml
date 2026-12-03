@@ -1,10 +1,14 @@
 name: Azure Deploy
+run-name: Azure Deploy ${{ inputs.environment }} ${{ inputs.git_sha }}
 
-# Manual only -- production never deploys automatically from every push
-# (Noetva D0 Section AK / I0-R1 Section 44). Depends on the existing `CI`
-# workflow's quality gates having already passed for the exact commit
-# being deployed -- verified explicitly below via the GitHub Checks API,
-# never assumed.
+# Manual only. For lifecycle-managed environments (dev, demo) the deployment
+# REFUSES unless the environment is already READY/IN_USE -- it never
+# dispatches Start (CDD-095 L-06: the old dispatch-and-wait deadlocked on the
+# shared concurrency group) -- and holds DEPLOY ownership for its whole
+# duration so no lifecycle operation or monitor can mutate the environment
+# underneath it (s.12.6). Staging and prod have no lifecycle authority and
+# keep the direct path. The run-name carries the exact environment token the
+# lifecycle "deployment in progress" check matches (L-08).
 on:
   workflow_dispatch:
     inputs:
@@ -19,23 +23,19 @@ on:
         type: string
 
 permissions:
-  id-token: write   # required for OIDC federation to Azure -- no AZURE_CLIENT_SECRET anywhere
+  id-token: write   # OIDC federation to Azure -- no client secret anywhere
   contents: read
   checks: read
+  actions: read
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
 
 env:
   ACR_REPO_BACKEND: noetva/backend
   ACR_REPO_FRONTEND: noetva/frontend
-
-# Noetva I-R2 Section 22: deployment shares the SAME concurrency domain as
-# every lifecycle workflow for this environment -- it cannot race a start,
-# stop, TTL sweep, or restart-monitor run targeting the same environment.
-# For `prod` this group is simply never contended (no lifecycle workflow
-# ever targets prod), so this is a no-op there and a real interlock
-# everywhere lifecycle automation exists.
-concurrency:
-  group: lifecycle-${{ inputs.environment }}
-  cancel-in-progress: false
+  NOETVA_LIFECYCLE_ACTOR: ${{ github.actor }}
 
 jobs:
   verify-ci-passed:
@@ -54,49 +54,41 @@ jobs:
             exit 1
           fi
 
-  # Noetva I-R2 Section 22/AA: if the target is one of the lifecycle-
-  # managed, currently-DORMANT environments, deployment invokes the real
-  # Start Noetva Environment workflow rather than deploying against a
-  # stopped database -- reused, not duplicated. `prod` has no lifecycle
-  # row and this step is a pure no-op for it.
   ensure-environment-ready:
     needs: verify-ci-passed
     runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    outputs:
+      owned: ${{ steps.own.outputs.owned }}
+      operation_id: ${{ steps.own.outputs.operation_id }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Azure login (lifecycle identity, OIDC federation)
-        if: inputs.environment != 'prod'
+      - name: Azure login (deployment identity, OIDC federation)
+        if: inputs.environment == 'dev' || inputs.environment == 'demo'
         uses: azure/login@v2
         with:
-          client-id: ${{ vars.NOETVA_LIFECYCLE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ vars.NOETVA_CICD_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Wake a DORMANT environment before deploying to it
-        if: inputs.environment != 'prod'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      - name: Require READY/IN_USE and acquire DEPLOY ownership (lifecycle-managed environments only)
+        id: own
         run: |
           set -euo pipefail
+          case "$ENV_NAME" in
+            dev|demo) ;;
+            *) echo "$ENV_NAME has no lifecycle authority; deploying without lifecycle ownership."; echo "owned=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+          esac
           source infra/azure/lifecycle/az_lifecycle_ops.sh
-          row=$(lifecycle_table_read "${{ inputs.environment }}")
-          state=$(echo "$row" | jq -r '.state // "DORMANT"')
-          if [ "$state" = "DORMANT" ]; then
-            echo "::notice::${{ inputs.environment }} is DORMANT -- dispatching Start Noetva Environment before deploying."
-            gh workflow run azure-lifecycle-start.yml -f environment="${{ inputs.environment }}" -f ttlHours=4
-            for i in $(seq 1 60); do
-              row=$(lifecycle_table_read "${{ inputs.environment }}")
-              state=$(echo "$row" | jq -r '.state // "DORMANT"')
-              [ "$state" = "READY" ] && exit 0
-              [[ "$state" == FAILED_* ]] && { echo "::error::Environment failed to start -- refusing to deploy."; exit 1; }
-              sleep 15
-            done
-            echo "::error::Environment did not reach READY in time -- refusing to deploy."
-            exit 1
-          fi
-          echo "${{ inputs.environment }} is already $state -- proceeding."
+          state=$(lifecycle_state_of "$ENV_NAME")
+          case "$state" in READY|IN_USE) ;; *) echo "::error::$ENV_NAME is $state. Start it (and attest) first; deploy never starts an environment."; exit 1 ;; esac
+          ownership_acquire "$ENV_NAME" DEPLOY
+          echo "owned=true" >> "$GITHUB_OUTPUT"
+          echo "operation_id=$NOETVA_OPERATION_ID" >> "$GITHUB_OUTPUT"
 
   build-and-push:
     needs: [verify-ci-passed, ensure-environment-ready]
@@ -114,16 +106,12 @@ jobs:
         uses: azure/login@v2
         with:
           client-id: ${{ vars.NOETVA_CICD_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: ACR login
         run: az acr login --name ${{ vars.NOETVA_ACR_NAME }}
 
-      # Backend: no NEXT_PUBLIC_* build args -- runtime-configured, so the
-      # SAME digest is valid to promote across environments unmodified
-      # (Noetva D0 Section O -- unaffected by the frontend's build-time
-      # OIDC constraint, Noetva I0-R1 Section 28/W).
       - name: Build and push backend image (tag = git SHA, never `latest`)
         id: push-backend
         run: |
@@ -134,11 +122,6 @@ jobs:
           digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE")
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
-      # Frontend: THIS environment's own NEXT_PUBLIC_OIDC_* build args are
-      # baked in now -- Noetva I0-R1 Section 28/W's resolution: frontend
-      # images are environment-specific, never promoted unchanged across
-      # environments. The image still traces to the same immutable git SHA
-      # and is never rebuilt again once pushed.
       - name: Build and push frontend image (environment-specific OIDC build args)
         id: push-frontend
         run: |
@@ -156,91 +139,131 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
   migrate:
-    needs: build-and-push
+    needs: [build-and-push, ensure-environment-ready]
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      JOB: noetva-${{ inputs.environment }}-eus2-migrate
+      OWNED: ${{ needs.ensure-environment-ready.outputs.owned }}
+      OP_ID: ${{ needs.ensure-environment-ready.outputs.operation_id }}
+      BACKEND_DIGEST: ${{ needs.build-and-push.outputs.backend_digest }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
     steps:
+      - uses: actions/checkout@v4
+
       - name: Azure login (OIDC federation)
         uses: azure/login@v2
         with:
           client-id: ${{ vars.NOETVA_CICD_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
 
-      # Runs ONLY the migration Job (Noetva D0 Section Z / I0-R1 Section
-      # 22) -- never the backend Container App itself, which never runs
-      # migrations on ordinary startup.
-      - name: Update migration Job image and start it
+      # Runs ONLY the migration Job -- never the backend Container App itself.
+      - name: Update the migration Job image, start it, and wait for THAT execution
         run: |
           set -euo pipefail
-          az containerapp job update \
-            --name "noetva-${{ inputs.environment }}-eus2-migrate" \
-            --resource-group "rg-noetva-${{ inputs.environment }}" \
-            --image "${{ needs.build-and-push.outputs.backend_digest }}"
-          az containerapp job start \
-            --name "noetva-${{ inputs.environment }}-eus2-migrate" \
-            --resource-group "rg-noetva-${{ inputs.environment }}"
-
-      - name: Wait for migration Job to complete and verify success
-        run: |
-          set -euo pipefail
-          for i in $(seq 1 60); do
-            status=$(az containerapp job execution list \
-              --name "noetva-${{ inputs.environment }}-eus2-migrate" \
-              --resource-group "rg-noetva-${{ inputs.environment }}" \
-              --query "[0].properties.status" -o tsv)
-            echo "migration job status: $status"
-            if [ "$status" = "Succeeded" ]; then exit 0; fi
-            if [ "$status" = "Failed" ]; then
-              echo "::error::Migration Job failed -- halting before any application deployment."
-              exit 1
-            fi
-            sleep 10
-          done
-          echo "::error::Migration Job did not complete in time."
-          exit 1
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          echo "" > "$RUNNER_TEMP/execution"
+          job_update() { az containerapp job update -g "$RG" -n "$JOB" --image "$BACKEND_DIGEST" --output none || return 2; }
+          job_start_wait() {
+            local started name status waited=0
+            started=$(az containerapp job start -g "$RG" -n "$JOB" --output json) || return 1
+            name=$(lc_json "$started" "d.get('name')"); [ -n "$name" ] || return 2
+            echo "$name" > "$RUNNER_TEMP/execution"
+            while [ "$waited" -lt 900 ]; do
+              status=$(az containerapp job execution show -g "$RG" -n "$JOB" --job-execution-name "$name" --query properties.status -o tsv 2>/dev/null || echo QUERY_ERROR)
+              case "$status" in Succeeded|Failed|Stopped|Degraded) return 0 ;; esac
+              sleep 10; waited=$((waited + 10))
+            done
+            return 2
+          }
+          if [ "$OWNED" = "true" ]; then
+            lifecycle_export NOETVA_OPERATION_KIND DEPLOY
+            ownership_continue "$ENV_NAME" "$OP_ID"
+            mutate_with_ownership "$ENV_NAME" job_update "$JOB" job_update || exit 1
+            mutate_with_ownership "$ENV_NAME" migration_job_start "$JOB" job_start_wait || exit 1
+          else
+            job_update || exit 1
+            job_start_wait || exit 1
+          fi
+          name=$(cat "$RUNNER_TEMP/execution")
+          status=$(az containerapp job execution show -g "$RG" -n "$JOB" --job-execution-name "$name" --query properties.status -o tsv)
+          [ "$status" = "Succeeded" ] || { echo "::error::migration execution $name ended $status -- halting before any application deployment"; exit 1; }
+          echo "migration execution $name: Succeeded"
 
   deploy:
-    needs: [build-and-push, migrate]
+    needs: [build-and-push, migrate, ensure-environment-ready]
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      OWNED: ${{ needs.ensure-environment-ready.outputs.owned }}
+      OP_ID: ${{ needs.ensure-environment-ready.outputs.operation_id }}
+      BACKEND_DIGEST: ${{ needs.build-and-push.outputs.backend_digest }}
+      FRONTEND_DIGEST: ${{ needs.build-and-push.outputs.frontend_digest }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
     steps:
+      - uses: actions/checkout@v4
+
       - name: Azure login (OIDC federation)
         uses: azure/login@v2
         with:
           client-id: ${{ vars.NOETVA_CICD_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Deploy backend Container App to the migrated digest
-        run: |
-          az containerapp update \
-            --name "noetva-${{ inputs.environment }}-eus2-backend" \
-            --resource-group "rg-noetva-${{ inputs.environment }}" \
-            --image "${{ needs.build-and-push.outputs.backend_digest }}"
-
-      - name: Deploy frontend Container App
-        run: |
-          az containerapp update \
-            --name "noetva-${{ inputs.environment }}-eus2-frontend" \
-            --resource-group "rg-noetva-${{ inputs.environment }}" \
-            --image "${{ needs.build-and-push.outputs.frontend_digest }}"
-
-      - name: Health check (liveness only -- see infra/azure/README.md on /health's known limitation)
+      - name: Deploy backend then frontend to the migrated digests
         run: |
           set -euo pipefail
-          backend_fqdn=$(az containerapp show --name "noetva-${{ inputs.environment }}-eus2-backend" \
-            --resource-group "rg-noetva-${{ inputs.environment }}" --query "properties.configuration.ingress.fqdn" -o tsv)
-          for i in $(seq 1 30); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' "https://$backend_fqdn/health" || echo 000)
-            [ "$code" = "200" ] && { echo "backend healthy"; break; }
-            sleep 5
-          done
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          app_update() { az containerapp update -g "$RG" -n "$1" --image "$2" --output none || return 2; }
+          if [ "$OWNED" = "true" ]; then
+            lifecycle_export NOETVA_OPERATION_KIND DEPLOY
+            ownership_continue "$ENV_NAME" "$OP_ID"
+            mutate_with_ownership "$ENV_NAME" app_update "noetva-${ENV_NAME}-eus2-backend" app_update "noetva-${ENV_NAME}-eus2-backend" "$BACKEND_DIGEST" || exit 1
+            mutate_with_ownership "$ENV_NAME" app_update "noetva-${ENV_NAME}-eus2-frontend" app_update "noetva-${ENV_NAME}-eus2-frontend" "$FRONTEND_DIGEST" || exit 1
+          else
+            app_update "noetva-${ENV_NAME}-eus2-backend" "$BACKEND_DIGEST" || exit 1
+            app_update "noetva-${ENV_NAME}-eus2-frontend" "$FRONTEND_DIGEST" || exit 1
+          fi
 
-      - name: Smoke test -- unauthenticated OQI request fails closed
+      - name: Health check (liveness) and unauthenticated OQI request fails closed
         run: |
           set -euo pipefail
-          backend_fqdn=$(az containerapp show --name "noetva-${{ inputs.environment }}-eus2-backend" \
-            --resource-group "rg-noetva-${{ inputs.environment }}" --query "properties.configuration.ingress.fqdn" -o tsv)
-          code=$(curl -s -o /dev/null -w '%{http_code}' "https://$backend_fqdn/api/v1/oqi/command-center")
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          backend_fqdn=$(az containerapp show -g "$RG" -n "noetva-${ENV_NAME}-eus2-backend" --query properties.configuration.ingress.fqdn -o tsv)
+          ok=false
+          for _ in $(seq 1 30); do [ "$(http_status "https://$backend_fqdn/health")" = "200" ] && { ok=true; break; }; sleep 5; done
+          [ "$ok" = "true" ] || { echo "::error::backend /health did not return 200"; exit 1; }
+          code=$(http_status "https://$backend_fqdn/api/v1/oqi/command-center")
           [ "$code" = "401" ] || { echo "::error::expected 401, got $code"; exit 1; }
+
+  release-ownership:
+    needs: [ensure-environment-ready, migrate, deploy]
+    if: always() && needs.ensure-environment-ready.outputs.owned == 'true'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      OP_ID: ${{ needs.ensure-environment-ready.outputs.operation_id }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login (OIDC federation)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.NOETVA_CICD_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Release DEPLOY ownership (refused, and reported, if an intent is unresolved)
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          lifecycle_export NOETVA_OPERATION_KIND DEPLOY
+          ownership_continue "$ENV_NAME" "$OP_ID" || { echo "::error::cannot continue DEPLOY ownership (unresolved intent?) -- run Reconcile"; exit 1; }
+          ownership_release "$ENV_NAME"

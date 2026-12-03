@@ -1,0 +1,218 @@
+name: Reconcile Noetva Environment
+
+# CDD-095 A-05 / s.11.5 / s.12.3 / s.13.9.
+#   report              read-only facts (public-safe), no writes
+#   adopt-dormant       insert DORMANT only for an ABSENT row with complete
+#                       observed evidence + confirm=ADOPT-DORMANT-<env>
+#   baseline            first fingerprint of an adopted, manually stopped
+#                       environment (certifies the state at baseline time only)
+#   reconcile-mutation  establish an OUTCOME_UNKNOWN mutation's outcome from
+#                       evidence (a)-(d); never by assumption
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environment"
+        required: true
+        type: choice
+        options: [dev, demo]
+      action:
+        description: "Reconciliation action"
+        required: true
+        type: choice
+        options: [report, adopt-dormant, baseline, reconcile-mutation]
+      confirm:
+        description: "adopt-dormant: ADOPT-DORMANT-<env>; baseline: BASELINE-<env>; reconcile-mutation: RECONCILE-<env>"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: lifecycle-${{ inputs.environment }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+  actions: read
+
+env:
+  NOETVA_LIFECYCLE_ACTOR: ${{ github.actor }}
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      ACTION: ${{ inputs.action }}
+      CONFIRM: ${{ inputs.confirm }}
+      RG: rg-noetva-${{ inputs.environment }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
+      NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
+      NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID: ${{ secrets.NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login (environment lifecycle identity)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Gather observed facts (read-only)
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          lifecycle_require_env "$ENV_NAME"
+          row=$(lifecycle_row_read "$ENV_NAME" state)
+          pg=$(postgres_state "$RG" "noetva-${ENV_NAME}-eus2-pg" 2>/dev/null || echo "")
+          fe=$(containerapp_running_status "$RG" "noetva-${ENV_NAME}-eus2-frontend" 2>/dev/null || echo "")
+          be=$(containerapp_running_status "$RG" "noetva-${ENV_NAME}-eus2-backend" 2>/dev/null || echo "")
+          cae=$(az containerapp env show -g "$RG" -n "noetva-${ENV_NAME}-eus2-cae" --query provisioningState -o tsv 2>/dev/null || echo "")
+          nonterminal=0
+          for job in $(az containerapp job list -g "$RG" --query "[].name" -o tsv 2>/dev/null || echo "__ERROR__"); do
+            [ "$job" = "__ERROR__" ] && { nonterminal=""; break; }
+            ex=$(migration_executions_json "$RG" "$job")
+            [ "$ex" = "ERROR" ] && { nonterminal=""; break; }
+            n=$(lc_json "$ex" "sum(1 for e in d if (e.get('status') or '') not in ('Succeeded','Failed','Stopped','Degraded'))")
+            nonterminal=$((nonterminal + n))
+          done
+          stopped_at=$(az monitor activity-log list --resource-id "$(az postgres flexible-server show -g "$RG" -n "noetva-${ENV_NAME}-eus2-pg" --query id -o tsv 2>/dev/null)" --offset 30d \
+            --query "[?operationName.value=='Microsoft.DBforPostgreSQL/flexibleServers/stop/action' && status.value=='Succeeded'] | [0].eventTimestamp" -o tsv 2>/dev/null || echo "")
+          python3 -I - "$row" "$pg" "$fe" "$be" "$cae" "$nonterminal" "$stopped_at" > "$RUNNER_TEMP/facts.json" <<'PY'
+          import json, sys
+          row, pg, fe, be, cae, nt, stopped = sys.argv[1:]
+          print(json.dumps({"rowAbsent": row == "{}", "postgresState": pg or None, "frontendRunningStatus": fe or None,
+                            "backendRunningStatus": be or None, "jobExecutionsNonTerminal": int(nt) if nt != "" else None,
+                            "managedEnvironmentPresent": True if cae == "Succeeded" else (None if cae == "" else False),
+                            "pgStoppedAt": stopped.replace("Z", "+00:00") if stopped else None}))
+          PY
+          echo "observed: lifecycle row $([ "$row" = "{}" ] && echo ABSENT || echo present); postgres=${pg:-UNREADABLE}; frontend=${fe:-UNREADABLE}; backend=${be:-UNREADABLE}; managed environment=${cae:-UNREADABLE}; non-terminal job executions=${nonterminal:-UNREADABLE}"
+
+      - name: adopt-dormant (insert-only, complete evidence)
+        if: inputs.action == 'adopt-dormant'
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          result=$(lc_cli adopt-dormant --environment "$ENV_NAME" --confirm "$CONFIRM" --actor "$NOETVA_LIFECYCLE_ACTOR" \
+            --workflow-run-id "$GITHUB_RUN_ID" --evidence-json "$(cat "$RUNNER_TEMP/facts.json")") \
+            || { echo "::error::$(echo "$result" | jq -r .error)"; exit 1; }
+          lifecycle_row_write "$ENV_NAME" state "$(echo "$result" | jq -c .entity)" INSERT
+          echo "::notice::$ENV_NAME adopted as DORMANT. Next: run action=baseline to record its first content fingerprint."
+
+      - name: baseline -- acquire BASELINE ownership, start PostgreSQL (apps stay stopped)
+        if: inputs.action == 'baseline'
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          [ "$CONFIRM" = "BASELINE-${ENV_NAME}" ] || { echo "::error::confirm must be BASELINE-${ENV_NAME}"; exit 1; }
+          row=$(lifecycle_row_read "$ENV_NAME" state)
+          lc_cli baseline-allowed --environment "$ENV_NAME" --current-row-json "$row" >/dev/null || { echo "::error::BASELINE only from DORMANT without a recorded fingerprint"; exit 1; }
+          facts=$(cat "$RUNNER_TEMP/facts.json")
+          [ "$(lc_json "$facts" "d['frontendRunningStatus']=='Stopped' and d['backendRunningStatus']=='Stopped' and d['jobExecutionsNonTerminal']==0")" = "True" ] \
+            || { echo "::error::apps must be Stopped and no job may be running before a baseline"; exit 1; }
+          ownership_acquire "$ENV_NAME" BASELINE
+          lifecycle_transition "$ENV_NAME" BASELINE_REQUESTED
+          server="noetva-${ENV_NAME}-eus2-pg"
+          mutate_with_ownership "$ENV_NAME" pg_start "$server" postgres_start_wait "$RG" "$server" || exit 1
+          lifecycle_transition "$ENV_NAME" BASELINE_VERIFYING_DATA
+
+      - name: Azure login (verification executor)
+        if: inputs.action == 'baseline'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_VERIFY_EXEC_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: baseline -- read-only fingerprint
+        if: inputs.action == 'baseline'
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          evidence=$(verify_job_run "$ENV_NAME" "$RG")
+          [ "$(lc_json "$evidence" "d['status']")" = "PASS" ] || { echo "::error::db-verify did not PASS"; exit 1; }
+          echo "$evidence" > "$RUNNER_TEMP/verify-evidence.json"
+
+      - name: Azure login (environment lifecycle identity)
+        if: inputs.action == 'baseline'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: baseline -- stop PostgreSQL, record DORMANT with fingerprint
+        if: inputs.action == 'baseline'
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          server="noetva-${ENV_NAME}-eus2-pg"
+          mutate_with_ownership "$ENV_NAME" pg_stop "$server" postgres_stop_wait "$RG" "$server" || exit 1
+          lifecycle_transition "$ENV_NAME" DORMANT --pg-stopped-at "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" \
+            --fingerprint-evidence-json "$(cat "$RUNNER_TEMP/verify-evidence.json")" --verify-image "$NOETVA_VERIFY_IMAGE" \
+            --baseline-origin ADOPTED_MANUAL
+          ownership_release "$ENV_NAME"
+          echo "::notice::Baseline recorded. It certifies the database as observed now, not before the manual stop."
+
+      - name: baseline -- on failure record FAILED_BASELINE (never force-release a pending intent)
+        if: failure() && inputs.action == 'baseline'
+        run: |
+          set -uo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          [ -n "${NOETVA_OPERATION_ID:-}" ] || exit 1
+          state=$(lifecycle_state_of "$ENV_NAME" || echo UNREADABLE)
+          case "$state" in BASELINE_REQUESTED|BASELINE_VERIFYING_DATA)
+            lifecycle_transition "$ENV_NAME" FAILED_BASELINE --error "baseline failed at $state" || true ;; esac
+          ownership_release "$ENV_NAME" || true
+          echo "::error::Baseline failed; the restart monitor contains PostgreSQL cost for FAILED_* states."
+          exit 1
+
+      - name: reconcile-mutation -- establish an unknown outcome from evidence (a)-(d)
+        if: inputs.action == 'reconcile-mutation'
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          [ "$CONFIRM" = "RECONCILE-${ENV_NAME}" ] || { echo "::error::confirm must be RECONCILE-${ENV_NAME}"; exit 1; }
+          ownrow=$(lifecycle_row_read "$ENV_NAME" ownership)
+          kind=$(lc_json "$ownrow" "d.get('pendingMutationKind') or ''")
+          target=$(lc_json "$ownrow" "d.get('pendingMutationTarget') or ''")
+          run_id=$(lc_json "$ownrow" "d.get('ownerRunId') or ''")
+          issued=$(lc_json "$ownrow" "d.get('pendingMutationIssuedAt') or ''")
+          [ -n "$kind" ] && [ -n "$target" ] || { echo "::error::no pending mutation to reconcile"; exit 1; }
+          case "$kind" in
+            pg_start|pg_stop) getter=postgres_state; rid=$(az postgres flexible-server show -g "$RG" -n "$target" --query id -o tsv) ;;
+            app_start|app_stop) getter=containerapp_running_status; rid=$(az containerapp show -g "$RG" -n "$target" --query id -o tsv) ;;
+            *) echo "::error::reconciliation of $kind requires a governed manual procedure"; exit 1 ;;
+          esac
+          run=$(gh run view "$run_id" --json status,updatedAt 2>/dev/null || echo "")
+          completed=$([ -n "$run" ] && lc_json "$run" "d['status']=='completed'" || echo "")
+          completed_at=$([ -n "$run" ] && lc_json "$run" "d['updatedAt'].replace('Z','+00:00')" || echo "")
+          s1=$("$getter" "$RG" "$target" 2>/dev/null || echo ""); t1=$(date -u +%Y-%m-%dT%H:%M:%S+00:00)
+          sleep 330
+          s2=$("$getter" "$RG" "$target" 2>/dev/null || echo ""); t2=$(date -u +%Y-%m-%dT%H:%M:%S+00:00)
+          ops=$(az monitor activity-log list --resource-id "$rid" --start-time "$issued" --output json 2>/dev/null || echo "")
+          nonterminal=$([ -n "$ops" ] && python3 -I -c 'import json,sys
+          ev=json.loads(sys.argv[1]); seen={}
+          for e in ev:
+              cid=e.get("correlationId"); st=(e.get("status") or {}).get("value","")
+              seen.setdefault(cid,set()).add(st)
+          print(sum(1 for s in seen.values() if not s & {"Succeeded","Failed","Canceled"}))' "$ops" || echo "")
+          evidence=$(python3 -I -c 'import json,sys
+          c,ca,s1,t1,s2,t2,n=sys.argv[1:]
+          print(json.dumps({"priorRunCompleted": {"True":True,"False":False}.get(c), "priorRunCompletedAt": ca or None,
+            "targetStateFirst": s1 or None, "targetStateFirstAt": t1, "targetStateSecond": s2 or None, "targetStateSecondAt": t2,
+            "activityLogNonTerminalOps": int(n) if n != "" else None}))' "$completed" "$completed_at" "$s1" "$t1" "$s2" "$t2" "$nonterminal")
+          result=$(lc_cli ownership reconcile --ownership-row-json "$ownrow" --evidence-json "$evidence") \
+            || { echo "::error::reconciliation refused: $(echo "$result" | jq -r .error)"; exit 1; }
+          lifecycle_row_write "$ENV_NAME" ownership "$(echo "$result" | jq -c .entity)" "$(lc_json "$ownrow" "d['etag']")"
+          echo "::notice::$kind on $target reconciled; observed terminal state: $s2."
+          # The interrupted operation is recorded as failed so a governed retry
+          # (Start/Stop/Baseline) can follow; nothing else is changed.
+          ownership_acquire "$ENV_NAME" RECONCILE_MUTATION
+          lifecycle_fail_current_operation "$ENV_NAME" "interrupted operation reconciled ($kind observed $s2)"
+          ownership_release "$ENV_NAME"

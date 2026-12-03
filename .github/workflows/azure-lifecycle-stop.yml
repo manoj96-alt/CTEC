@@ -1,13 +1,11 @@
 name: Stop Noetva Environment
 
-# Noetva I-R2 Section 14: the frozen 20-step shutdown sequence. Production
-# is structurally absent from the choice list -- not merely rejected.
-#
-# Noetva R4-I: every intent/terminal state below is now durably persisted
-# through the governed `lifecycle_apply_transition` wrapper (R4-DRG D1
-# correction). DORMANT is only ever persisted after Postgres has been
-# verified Stopped (Section 19's dormancy-honesty invariant, unchanged
-# from before this phase -- only the persistence itself was missing).
+# CDD-095 AZCO-I1: governed READY/IN_USE/FAILED_* -> DORMANT.
+# Dispatchable by an operator AND reusable (workflow_call) by the nightly
+# sweep, so the stop sequence exists exactly once. Production and staging are
+# structurally absent. Every Azure mutation runs under STOP ownership via
+# mutate_with_ownership; the database is fingerprinted (db-verify, no other
+# sessions) after the apps stop and BEFORE PostgreSQL stops (L-10, s.13.9).
 on:
   workflow_dispatch:
     inputs:
@@ -15,7 +13,16 @@ on:
         description: "Environment to stop"
         required: true
         type: choice
-        options: [dev, staging, demo]
+        options: [dev, demo]
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+      initiator:
+        required: false
+        type: string
+        default: SCHEDULE
 
 concurrency:
   group: lifecycle-${{ inputs.environment }}
@@ -24,191 +31,108 @@ concurrency:
 permissions:
   id-token: write
   contents: read
+  actions: read
 
 env:
   NOETVA_LIFECYCLE_ACTOR: ${{ github.actor }}
-  NOETVA_LIFECYCLE_RUN_ID: ${{ github.run_id }}
 
 jobs:
   stop:
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
+      NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
+      NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID: ${{ secrets.NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Azure login (lifecycle identity, OIDC federation)
+      - name: Azure login (environment lifecycle identity)
         uses: azure/login@v2
         with:
-          client-id: ${{ vars.NOETVA_LIFECYCLE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Persist DRAIN_REQUESTED, evaluate stop preconditions (migration/deployment/hold/sessions)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
-          NOETVA_PG_ADMIN_PASSWORD: ${{ secrets.NOETVA_PG_ADMIN_PASSWORD }}
+      - name: Preconditions (fail closed), acquire STOP ownership, DRAIN_REQUESTED
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
-          env="${{ inputs.environment }}"
-          rg="rg-noetva-${env}"
-          job="noetva-${env}-eus2-migrate"
+          lifecycle_require_env "$ENV_NAME"
+          state=$(lifecycle_state_of "$ENV_NAME")
+          case "$state" in READY|IN_USE|FAILED_START|FAILED_STOP) ;; *) echo "::error::cannot stop from $state"; exit 1 ;; esac
+          row=$(lifecycle_row_read "$ENV_NAME" state)
+          lc_cli evaluate-stop --environment "$ENV_NAME" --current-row-json "$row" \
+            --migration-executions-json "$(migration_executions_json "$RG" "noetva-${ENV_NAME}-eus2-migrate")" \
+            --deploy-runs-json "$(deploy_runs_json)" >/dev/null || { echo "::error::stop preconditions refused (see above)"; exit 1; }
+          ownership_acquire "$ENV_NAME" STOP
+          lifecycle_transition "$ENV_NAME" DRAIN_REQUESTED
 
-          migration_running=false
-          migration_job_is_running "$rg" "$job" && migration_running=true
-
-          deployment_running=false
-          deployment_in_progress_for_environment "$env" && deployment_running=true
-
-          row=$(lifecycle_table_read "$env")
-          hold_until=$(echo "$row" | jq -r '.holdUntil // empty')
-          hold_active=false
-          if [ -n "$hold_until" ] && [ "$(date -u -d "$hold_until" +%s 2>/dev/null || echo 0)" -gt "$(date -u +%s)" ]; then
-            hold_active=true
-          fi
-
-          args=()
-          [ "$migration_running" = "true" ] && args+=(--migration-job-running)
-          [ "$deployment_running" = "true" ] && args+=(--deployment-in-progress)
-          [ "$hold_active" = "true" ] && args+=(--hold-active)
-
-          result=$(python3 infra/azure/lifecycle/lifecycle_cli.py evaluate-stop-preconditions "${args[@]}")
-          echo "$result"
-          can_stop=$(echo "$result" | jq -r .canStop)
-          if [ "$can_stop" != "true" ]; then
-            echo "::error::Stop refused: $(echo "$result" | jq -r '.reasons | join("; ")')"
-            exit 1
-          fi
-
-          # DRAIN_REQUESTED is persisted only once preconditions are
-          # confirmed clear -- a refused stop above never touches the
-          # lifecycle row at all (Noetva I-R2 Section 23/24, unchanged).
-          lifecycle_apply_transition "$env" DRAIN_REQUESTED "$NOETVA_LIFECYCLE_ACTOR" \
-            --workflow-run-id "$NOETVA_LIFECYCLE_RUN_ID"
-
-      # Noetva G-R3 Section 14: suppression is enabled BEFORE revision
-      # deactivation begins, precisely so the deactivation itself never
-      # triggers a false availability alert. Disclosed, not hidden: Azure's
-      # own documentation states this can take up to 30 minutes to actually
-      # take effect -- this ordering minimizes, but does not eliminate,
-      # that window.
-      - name: Enable availability-alert suppression (DRAIN_REQUESTED -> STOPPING)
+      - name: STOPPING_APPLICATION -- stop frontend and backend (app-level stop)
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
-          rg="rg-noetva-${{ inputs.environment }}"
-          alert_suppression_set "$rg" "noetva-${{ inputs.environment }}-eus2-availability-suppression" true
-
-      - name: Persist STOPPING_APPLICATION, deactivate frontend and backend revisions
-        env:
-          NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
-        run: |
-          set -euo pipefail
-          source infra/azure/lifecycle/az_lifecycle_ops.sh
-          env="${{ inputs.environment }}"
-          lifecycle_apply_transition "$env" STOPPING_APPLICATION "$NOETVA_LIFECYCLE_ACTOR" \
-            --workflow-run-id "$NOETVA_LIFECYCLE_RUN_ID"
-          rg="rg-noetva-${env}"
+          lifecycle_transition "$ENV_NAME" STOPPING_APPLICATION
           for app in frontend backend; do
-            name="noetva-${env}-eus2-${app}"
-            revision=$(containerapp_active_revision_name "$rg" "$name")
-            containerapp_deactivate_revision "$rg" "$name" "$revision"
-            active=$(containerapp_revision_active "$rg" "$revision")
-            if [ "$active" = "true" ]; then
-              echo "::error::$app revision did not deactivate -- FAILED_STOP"
-              lifecycle_apply_transition "$env" FAILED_STOP "$NOETVA_LIFECYCLE_ACTOR" \
-                --workflow-run-id "$NOETVA_LIFECYCLE_RUN_ID" --error "$app revision did not deactivate"
-              exit 1
-            fi
+            name="noetva-${ENV_NAME}-eus2-${app}"
+            mutate_with_ownership "$ENV_NAME" app_stop "$name" containerapp_stop_wait "$RG" "$name" \
+              || { echo "::error::$app did not reach Stopped"; exit 1; }
           done
+          lifecycle_transition "$ENV_NAME" STOPPING_VERIFYING_DATA
 
-      - name: Persist STOPPING_DATABASE, verify no unsafe DB sessions, then stop PostgreSQL
-        env:
-          NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
-          NOETVA_PG_ADMIN_PASSWORD: ${{ secrets.NOETVA_PG_ADMIN_PASSWORD }}
+      - name: Azure login (verification executor -- may start ONLY the db-verify job)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_VERIFY_EXEC_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: STOPPING_VERIFYING_DATA -- read-only fingerprint with no other sessions
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
-          env="${{ inputs.environment }}"
-          lifecycle_apply_transition "$env" STOPPING_DATABASE "$NOETVA_LIFECYCLE_ACTOR" \
-            --workflow-run-id "$NOETVA_LIFECYCLE_RUN_ID"
-          rg="rg-noetva-${env}"
-          server="noetva-${env}-eus2-pg"
-          host="${server}.postgres.database.azure.com"
-          if postgres_has_unsafe_long_running_session "$host" "noetva_pg_admin"; then
-            echo "::error::Unsafe long-running DB session detected -- stop refused, not automatically terminated (Noetva I-R2 Section 24)"
-            lifecycle_apply_transition "$env" FAILED_STOP "$NOETVA_LIFECYCLE_ACTOR" \
-              --workflow-run-id "$NOETVA_LIFECYCLE_RUN_ID" --error "unsafe long-running DB session detected, refused to stop"
-            exit 1
-          fi
-          postgres_stop "$rg" "$server"
-          for i in $(seq 1 60); do
-            state=$(postgres_state "$rg" "$server")
-            echo "postgres state: $state"
-            [ "$state" = "Stopped" ] && exit 0
-            sleep 10
-          done
-          echo "::error::PostgreSQL did not reach Stopped -- FAILED_STOP"
-          lifecycle_apply_transition "$env" FAILED_STOP "$NOETVA_LIFECYCLE_ACTOR" \
-            --workflow-run-id "$NOETVA_LIFECYCLE_RUN_ID" --error "PostgreSQL did not reach Stopped within 600s"
-          exit 1
+          evidence=$(verify_job_run "$ENV_NAME" "$RG")
+          status=$(lc_json "$evidence" "d['status']")
+          [ "$status" = "PASS" ] || { echo "::error::db-verify did not PASS ($(lc_json "$evidence" "','.join(d.get('reasons',[]))"))"; exit 1; }
+          echo "$evidence" > "$RUNNER_TEMP/verify-evidence.json"
+          echo "::notice::db-verify PASS, fingerprint prefix $(lc_json "$evidence" "d['contentFingerprint'][:8]")"
 
-      # DORMANT is only ever persisted here, strictly after the Postgres-
-      # Stopped poll above has succeeded -- never merely because the CLI
-      # commands issuing the stop returned success (Noetva R4-I Section
-      # 19's dormancy-honesty invariant).
-      - name: Persist DORMANT and next auto-restart-risk timestamp
-        env:
-          NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      - name: Azure login (environment lifecycle identity)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: STOPPING_DATABASE -> DORMANT (only after PostgreSQL is observed Stopped)
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
-          env="${{ inputs.environment }}"
-          risk=$(python3 infra/azure/lifecycle/lifecycle_cli.py compute-restart-risk --stopped-at "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" | jq -r .dbAutoRestartRiskAt)
-          lifecycle_apply_transition "$env" DORMANT "$NOETVA_LIFECYCLE_ACTOR" \
-            --workflow-run-id "$NOETVA_LIFECYCLE_RUN_ID" --db-auto-restart-risk-at "$risk"
-          echo "::notice::DORMANT. Next auto-restart risk (Azure's own 7-day behavior): $risk"
+          lifecycle_transition "$ENV_NAME" STOPPING_DATABASE
+          server="noetva-${ENV_NAME}-eus2-pg"
+          mutate_with_ownership "$ENV_NAME" pg_stop "$server" postgres_stop_wait "$RG" "$server" \
+            || { echo "::error::PostgreSQL did not reach Stopped"; exit 1; }
+          lifecycle_transition "$ENV_NAME" DORMANT --pg-stopped-at "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" \
+            --fingerprint-evidence-json "$(cat "$RUNNER_TEMP/verify-evidence.json")" --verify-image "$NOETVA_VERIFY_IMAGE"
+          ownership_release "$ENV_NAME"
+          echo "::notice::DORMANT; content fingerprint recorded."
 
-      - name: Report remaining billable resource categories
-        run: |
-          cat <<'EOF'
-          Remaining while DORMANT (Noetva G-R2 Section AH, not $0):
-            - PostgreSQL storage + backup storage
-            - ACR Premium (fixed monthly charge)
-            - Key Vault (operation-based)
-            - VNet/Private DNS (negligible)
-            - NAT Gateway + Public IP, where provisioned for this environment
-            - Log Analytics retained data
-          EOF
-
-      # Noetva G-R3 Section 12/14/38 + R4-I: safety net only, mirroring
-      # start.yml's own FSM-aware cleanup step. FAILED_STOP is only
-      # attempted from a state that can legally reach it; a failure after
-      # DORMANT was already persisted (e.g. the "report billable
-      # resources" step, which cannot fail) is not treated as a stop
-      # failure.
-      - name: On any failure above, persist FAILED_STOP if not already recorded, and restore normal alerting
+      - name: On failure -- record FAILED_STOP if still owned; never force-release a pending intent
         if: failure()
-        env:
-          NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
-          env="${{ inputs.environment }}"
-          row=$(lifecycle_table_read "$env" || echo '{}')
-          state=$(echo "$row" | jq -r '.state // "DORMANT"')
+          [ -n "${NOETVA_OPERATION_ID:-}" ] || { echo "no ownership was acquired; nothing to record"; exit 1; }
+          state=$(lifecycle_state_of "$ENV_NAME" || echo "UNREADABLE")
           case "$state" in
-            DRAIN_REQUESTED|STOPPING_APPLICATION|STOPPING_DATABASE)
-              lifecycle_apply_transition "$env" FAILED_STOP "$NOETVA_LIFECYCLE_ACTOR" \
-                --workflow-run-id "$NOETVA_LIFECYCLE_RUN_ID" \
-                --error "unexpected failure -- see this workflow run's step logs (safety-net cleanup, not a specific instrumented failure branch)" \
-                || echo "::warning::could not persist FAILED_STOP from $state -- see logs above"
-              ;;
-            *)
-              echo "state is already $state -- no FAILED_STOP transition needed from here."
-              ;;
+            DRAIN_REQUESTED|STOPPING_APPLICATION|STOPPING_VERIFYING_DATA|STOPPING_DATABASE)
+              lifecycle_transition "$ENV_NAME" FAILED_STOP --error "stop failed at $state (see run ${GITHUB_RUN_ID})" \
+                || echo "::warning::could not record FAILED_STOP" ;;
           esac
-          rg="rg-noetva-${env}"
-          alert_suppression_set "$rg" "noetva-${env}-eus2-availability-suppression" false
-          echo "::error::Stop sequence failed -- alerting restored, cost alert must remain active (Noetva I-R2 Section 14/O)."
+          ownership_release "$ENV_NAME" || true
+          echo "::error::Stop failed from $state. The restart monitor will contain cost (PostgreSQL re-stop) for FAILED_* states."
+          exit 1
