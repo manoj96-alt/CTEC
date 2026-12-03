@@ -2,22 +2,38 @@
 
 This directory implements (as reviewable, non-deployed code) the architecture frozen in `NOETVA-AZURE-PRODUCTION-ARCHITECTURE-D0`, extended by `NOETVA-AZURE-COST-LIFECYCLE-G-R2`/`I-R2` with a governed, cost-aware start/stop lifecycle for DEV/STAGING/DEMO. **Nothing in this directory has been deployed.** No Azure resource exists as a result of any phase to date. See the I0-R1 and I-R2 final reports for the complete audit trail.
 
-## CEO / operator runbook (Noetva I-R2 Section 36)
+## Operator runbook (CDD-095 AZCO-I1)
 
-Normal demo operation never requires the Azure Portal. Everything below is a GitHub Actions "Run workflow" click, under this repository's **Actions** tab:
+**Status: SOURCE-PROVEN only.** Lifecycle automation becomes RUNTIME-PROVEN for an environment only after its separately authorized I1-RT steps and the V4 gate. Until then, operate PostgreSQL by hand using the interim procedure (deployment guide Part 45, H-2).
 
-| I want to... | Workflow | What to fill in |
+Everything below is a GitHub Actions "Run workflow" click. Only `dev` and `demo` are selectable (H-10); staging and production are structurally excluded.
+
+| I want to... | Workflow | Inputs |
 |---|---|---|
-| **Start Noetva Demo** | `Start Noetva Environment` | `environment = demo`, optional `ttlHours` (default 4) |
-| **Stop Noetva Demo** | `Stop Noetva Environment` | `environment = demo` |
-| **Extend Noetva Demo** | `Extend Noetva Environment` | `environment = demo`, `additionalHours` |
-| **Hold Noetva Demo** (e.g. for a long workshop) | `Hold Noetva Environment` | `environment = demo`, `holdUntilUtc` (an absolute time — no permanent hold exists) |
-| **Check Noetva Demo Status** | `Check Noetva Environment Status` | `environment = demo` |
-| **Check Noetva Monthly Cost** | Azure Portal → Cost Management (no GitHub workflow needed — see G-R2's cost model for what to expect) |
+| See facts / adopt a manually stopped environment / record its first fingerprint / resolve an unknown outcome | `Reconcile Noetva Environment` | `action` = report / adopt-dormant / baseline / reconcile-mutation, plus the exact `confirm` string |
+| Start | `Start Noetva Environment` | `environment` (ends awaiting attestation; prints `operationId`) |
+| Declare READY after a real browser login | `Attest Noetva Environment Authentication` | `operation_id`, `ttl_hours`, `confirm=ATTEST-AUTH-<env>-<operationId>` |
+| Stop | `Stop Noetva Environment` | `environment` |
+| Extend / Hold / Status | `Extend…` / `Hold…` / `Check… Status` | as prompted |
 
-The same five workflows work identically for `dev`/`staging`. `production` is never a selectable option in any of them — it structurally cannot be targeted by this automation.
+**Guarantees enforced in source:**
+- Every Azure change runs under per-environment **ownership** with a write-ahead intent. An unknown outcome blocks everything until reconciled.
+- Start refuses unless the read-only **db-verify** content fingerprint equals the recorded one.
+- The restart monitor (every 6 h) posts a per-environment heartbeat and contains abandoned or failed operations.
+- The nightly sweep calls Stop for expired environments.
 
-A forgotten demo shuts itself down on its own: the TTL expires (default 4h), and the nightly sweep (`Noetva Nightly Lifecycle Sweep`, 08:00 UTC daily) catches anything TTL didn't. A separate `Noetva PostgreSQL Restart Monitor` runs daily specifically to catch Azure's own documented 7-day auto-restart behavior and safely re-stop a database that came back on its own.
+**Layout of the AZCO-I1 additions:**
+- `lifecycle/`: `lifecycle_controller.py` (state graph, pure decisions), `ownership.py` (fencing protocol), `lifecycle_cli.py`, `az_lifecycle_ops.sh` (the only `az` surface), tests, `recreation_schema.json` (I2 schema only).
+- `db-verify/`: read-only verification image, script, frozen spec, unit tests, and `docker_verify_proof.sh` (V3, local Docker only).
+- `db-bootstrap/003_create_verify_role.sql`: SELECT-only role. **Creating it in Azure is a separate DB authorization.**
+- `lifecycle-main.bicep` (control plane, Dev-only default), `db-verify-deploy.bicep` (RT-5b), `modules/verify-job-policy.bicep` (RT-5a), `modules/lifecycle-heartbeat.bicep`, `modules/{lifecycle-identity,verify-exec-identity,dbverify-identity,lifecycle-state-storage}.bicep`.
+
+**Verification (local only):**
+```bash
+python3 -m pytest -p no:cacheprovider infra/azure/lifecycle infra/azure/db-verify   # V0 (+ V2 interleavings)
+python3 infra/azure/validation/lifecycle_static_checks.py                          # V1 static + V2 shim
+infra/azure/db-verify/docker_verify_proof.sh                                       # V3 (Docker; disposable)
+```
 
 ## Status legend used throughout this document
 

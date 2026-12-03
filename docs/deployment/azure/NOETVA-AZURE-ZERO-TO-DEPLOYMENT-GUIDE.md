@@ -423,7 +423,8 @@ BUDGET_ALERT_EMAIL = ______________________
 
 | Resource | Running cost | Cost while Noetva-DORMANT (Stopped) | Residual cost regardless |
 |---|---|---|---|
-| Container Apps (frontend+backend) | Usage-based, `minReplicas=0` so scales toward $0 with no traffic | **$0** — Noetva deactivates the revision entirely, not just scale-to-zero | — |
+| Container Apps (frontend+backend) | Usage-based, `minReplicas=0` so scales toward $0 with no traffic | **$0** — Noetva stops the apps (app-level stop), not just scale-to-zero | — |
+| Container Apps environment networking (Standard Load Balancer + Standard Public IP in the `ME_*` resource group) | ~$21.60/month | **Still billed while DORMANT** (removed only by Deep Hibernation, AZCO-I3) | Exists as long as the environment exists |
 | PostgreSQL compute (`Standard_B1ms`, Burstable) | Billed while running | **$0** — the server is genuinely stopped, not merely idle | — |
 | PostgreSQL storage + 7-day backups | Billed | **Still billed** | 32 GiB storage + backups |
 | Azure Container Registry (Basic) | Fixed monthly charge | Fixed monthly charge | Same regardless of lifecycle state |
@@ -1772,137 +1773,156 @@ az deployment group create --resource-group rg-noetva-dev \
 
 ---
 
-# PART 38 — Lifecycle control, explained
+# PART 38 — Lifecycle control, explained (CDD-095 AZCO-I1)
 
-Noetva's DEV/staging/demo environments are not meant to run 24/7 — they're meant to be *governed dormant* most of the time, and started only when someone is actually using them. This is not the same as Azure's own "scale to zero" — Noetva deliberately **deactivates** the Container App revision entirely (a stronger, genuinely-$0-compute state) and **stops** the Postgres server outright, and it durably remembers which state each environment is in inside the shared Azure Storage Table from Part 21.
+**Status labels used in Parts 38–45:**
+- **SOURCE-PROVEN**: implemented and verified locally by unit, shim, static and Docker checks.
+- **RUNTIME-PROVEN**: verified against real Azure.
 
-**The 12 states, exactly, from `lifecycle_controller.py`:**
+**As of this writing every procedure below is SOURCE-PROVEN only.** Each becomes RUNTIME-PROVEN only after the separately authorized I1-RT steps (RT-1…RT-7) and the V4 gate. Until then, follow the **interim procedure in Part 45** for every environment.
 
-```
-DORMANT -> START_REQUESTED -> STARTING_DATABASE -> STARTING_APPLICATION
-        -> VERIFYING -> READY -> IN_USE -> DRAIN_REQUESTED
-        -> STOPPING_APPLICATION -> STOPPING_DATABASE -> DORMANT
+Each environment has its own lifecycle **table** (`noetvalifecycle<env>`) with two rows:
+- `state`: the lifecycle state;
+- `ownership`: who may currently change Azure resources.
 
-FAILED_START: reachable from any of the four STARTING/VERIFYING states
-FAILED_STOP:  reachable from DRAIN_REQUESTED/STOPPING_APPLICATION/STOPPING_DATABASE
-```
+Every Azure change (PostgreSQL start/stop, app start/stop, the verification job start, a deployment) happens only while its operation holds **ownership**. Each change writes an *intent* first and records its *outcome* afterwards. If an outcome cannot be established, the environment enters **`OUTCOME_UNKNOWN`** and **nothing else can change it** until you reconcile (Part 44a).
 
-Every transition is validated against an explicit allow-list — nothing not listed is ever silently permitted.
+**States.**
+- Steady: `DORMANT`, `READY`, `IN_USE`.
+- Start: `START_REQUESTED → STARTING_DATABASE → STARTING_VERIFYING_DATA → STARTING_APPLICATION → VERIFYING → START_AWAITING_AUTH_ATTESTATION → READY`.
+- Stop: `DRAIN_REQUESTED → STOPPING_APPLICATION → STOPPING_VERIFYING_DATA → STOPPING_DATABASE → DORMANT`.
+- Baseline: `BASELINE_REQUESTED → BASELINE_VERIFYING_DATA → DORMANT`.
+- Failures: `FAILED_START`, `FAILED_STOP`, `FAILED_BASELINE`.
+- **No row at all = UNINITIALIZED**: only *Reconcile* may act. It is never treated as DORMANT.
 
-**Why this exists at all, and why you should trust it now:** an earlier version of this exact automation had a real defect — it computed the correct next state but never actually saved it, so none of Start/Stop/Extend/Hold/the nightly sweep/the restart monitor could reliably track reality. That defect is fixed and merged into the source you are deploying from (commit `4567164`, PR #197) — every transition below is now genuinely written to the Storage Table, proven end-to-end against a simulated Azure backend before merge. What remains **unproven until you do it for real in this Part**: the exact live behavior against a real Azure Storage Table (Part 19 of the register below).
+**The data fingerprint.** Every Stop and every Start runs the read-only **db-verify** job inside the private network.
+- It computes a keyed content fingerprint of every table and every column.
+- Start refuses unless the fingerprint is **exactly equal** to the one recorded at the last Stop or Baseline. There is no waiver.
+- Evidence contains hashes and counts only, never data.
 
-**Truthful status of this mechanism in the reference deployment: PROVEN IN SOURCE ONLY — NOT LIVE-VERIFIED.** The lifecycle mechanism above is real, tested source. But `id-lifecycle`'s federated identity was never deployed live to Azure in the reference deployment (confirm for yourself: `az identity list --resource-group rg-noetva-dev -o table` — if `id-lifecycle` is absent, it hasn't been applied), and the GitHub Actions variables the lifecycle workflows read (`NOETVA_LIFECYCLE_CLIENT_ID`, `NOETVA_LIFECYCLE_STORAGE_ACCOUNT`) are correspondingly unset. **Do not assume `gh workflow run azure-lifecycle-stop.yml` works out of the box in a freshly reproduced environment** — Parts 39–45 below describe the real, designed behavior, but you must deploy `id-lifecycle` (its own Bicep module, `lifecycle-main.bicep`, plus the GitHub Environment variables in Part 20's table) before any of Parts 39–45 can actually run. Treat this as an optional, deferred step — the main path of this guide (a manually-operated environment you start/stop yourself via direct `az` commands, e.g. `az postgres flexible-server stop`/`start` and `az containerapp revision deactivate`/`activate`) works standalone without it.
+**Self-approval.** In this single-operator NonProd setup, approving your own run is **not independent review** (H-7).
 
-**Never describe DEV as automated, self-managing, or "set it and forget it" unless you have personally deployed `id-lifecycle` and run each workflow below for real.**
+**Never:**
+- start/stop/delete anything by hand in the Portal or CLI while automation is in use;
+- edit `ME_*` resource groups;
+- unlock ACR images;
+- proxy application DNS records through Cloudflare;
+- create API tokens.
 
 ---
 
-# PART 39 — Start DEV
+# PART 39 — First-time adoption, baseline and Start
 
-**Who may invoke it:** anyone with access to trigger GitHub Actions workflows in the `dev` GitHub Environment.
+**First time only (SOURCE-PROVEN):**
+1. Run **Reconcile Noetva Environment**, `action=report`, and read the observed facts.
+2. If PostgreSQL and both apps are `Stopped` and no job is running, run `action=adopt-dormant`, `confirm=ADOPT-DORMANT-<env>`. Adoption refuses on any unknown fact.
+3. Run `action=baseline`, `confirm=BASELINE-<env>`.
+   - It starts PostgreSQL with the apps still stopped, fingerprints the database, and stops PostgreSQL again.
+   - **Limitation:** a baseline certifies the database as observed then, not as it was before the original manual stop.
 
-**Where:** `github.com/manoj96-alt/CTEC` → **Actions** → **Start Noetva Environment** → **Run workflow** → `environment: dev`, `ttlHours` (1–12, default 4) → **Run workflow**.
+**Start (SOURCE-PROVEN):**
+1. Run **Start Noetva Environment** with `environment`.
+2. It ends in `START_AWAITING_AUTH_ATTESTATION` and prints an `operationId`.
+3. Log in through the browser (custom domain once G-1 is live).
+4. Run **Attest Noetva Environment Authentication** with that `operationId`, `ttl_hours`, and `confirm=ATTEST-AUTH-<env>-<operationId>`.
+5. READY is declared only if health, frontend and the unauthenticated-401 checks pass again, **and** the Start run's verified fingerprint belongs to this same operation.
 
-**What it does, in order, each state durably persisted before the corresponding action:**
+If you never attest, the Start operation expires after **4 hours**. The restart monitor then **contains** it: it stops the apps and PostgreSQL and records `FAILED_START`.
 
-1. Persists `START_REQUESTED` (the lifecycle lock).
-2. Persists `STARTING_DATABASE`, then starts PostgreSQL and polls until `Ready`.
-3. Validates the database read-only (never runs migrations or seeders here).
-4. Persists `STARTING_APPLICATION`, then activates the backend and frontend revisions.
-5. Persists `VERIFYING`, then waits for backend `/health`.
-6. Persists `READY` with the computed TTL expiry, then disables alert suppression.
-
-**On any failure at any point**, the specific step persists `FAILED_START` with a real, specific error message — not merely a log line — before exiting, and a safety-net cleanup step restores alerting regardless of exactly where the failure occurred.
-
-**Verify (`[AZURE READ-ONLY]`):**
-
-```bash
-az postgres flexible-server show --resource-group rg-noetva-dev --name noetva-dev-eus2-pg --query state -o tsv
-az containerapp revision list --resource-group rg-noetva-dev --name noetva-dev-eus2-backend --query "[?properties.active].name" -o tsv
-```
-
-Do not manually start Postgres or activate a revision by hand as routine operation — the lifecycle workflow is the single authoritative path; a manual action bypasses the durable state tracking entirely.
+**Demo:** stays DORMANT during fundraising windows. Plan a Resume (I3) at least 2 hours ahead (H-13).
 
 ---
 
 # PART 40 — Status
 
-**Where:** **Actions** → **Check Noetva Environment Status** → `environment: dev` → **Run workflow**.
+**Check Noetva Environment Status** prints only public-safe fields:
+- state (or UNINITIALIZED);
+- ownership held/condition/pending intent;
+- PostgreSQL and app running states;
+- TTL, hold, monitor classification;
+- whether a fingerprint is recorded.
 
-**What it shows, side by side, deliberately:**
-
-```
-lifecycle state:          READY       <- from the Storage Table (control-plane state)
-postgres actual state:    Ready       <- live Azure query (observed state)
-backend revision active:  true
-frontend revision active: true
-TTL expiry:                <timestamp>
-hold expiry:               none
-```
-
-**If the two disagree** — e.g. lifecycle state says `DORMANT` but Postgres actually reports `Ready` — **treat this as a genuine anomaly, not something to silently accept.** This exact situation is what Part 45's restart monitor exists to catch and correct automatically; if you see it between scheduled runs, you may re-run the restart monitor workflow manually rather than waiting.
+GitHub Actions logs on this public repository are **public**. No identifier, fingerprint or `az` output is printed.
 
 ---
 
 # PART 41 — Extend
 
-**Where:** **Actions** → **Extend Noetva Environment** → `environment: dev`, `additionalHours`.
-
-**Only valid from `READY`/`IN_USE`.** Source-verified: default TTL 4 hours, bounds 1–12 hours (`TTL_MIN_HOURS`/`TTL_MAX_HOURS`/`TTL_DEFAULT_HOURS` in `lifecycle_controller.py`). Extends from the **existing** expiry, not from now — a mid-session extension never shortens your remaining time.
-
-**SOURCE-VERIFIED, AZURE-RUNTIME-VERIFICATION REQUIRED** — the persistence path is proven end-to-end against a simulated backend; confirm once, for real, that a real Storage Table write actually reflects the new expiry (Part 19 register).
+**Extend Noetva Environment**: READY/IN_USE only, 1–12 hours, ETag-conditional. No Azure resource is touched.
 
 ---
 
 # PART 42 — Hold
 
-**Where:** **Actions** → **Hold Noetva Environment** → `environment: dev`, `holdUntilUtc` (an absolute timestamp, e.g. `2026-09-15T18:00:00Z`).
-
-**No permanent Hold exists — structurally, not just by policy.** There is no "forever" input anywhere in this workflow. Use Hold for a bounded, known-duration need (a workshop, an extended debugging session) so the nightly sweep doesn't stop the environment out from under you.
-
-**Interaction with Stop/nightly sweep:** an active Hold causes both the manual Stop workflow and the nightly sweep to refuse, with a specific reason — never a silent skip.
-
-**SOURCE-VERIFIED, AZURE-RUNTIME-VERIFICATION REQUIRED**, same caveat as Part 41.
+**Hold Noetva Environment** requires an absolute UTC timestamp **with a timezone**, in the future, at most 30 days ahead. An unparseable value is refused. Readers treat any unreadable hold as **active** (fail closed). Holds lapse automatically.
 
 ---
 
-# PART 43 — Stop DEV
+# PART 43 — Stop
 
-**Where:** **Actions** → **Stop Noetva Environment** → `environment: dev` → **Run workflow**.
+**Stop Noetva Environment** proceeds only when all of these hold:
+- the migration job is provably not running (a failed query refuses);
+- no deployment is queued or running (an API error refuses);
+- no hold is active.
 
-**Preconditions checked before anything is touched:** no migration Job running, no deployment in progress for `dev`, no active Hold, no unsafe long-running database session (diagnostic only — never auto-terminated; the stop is refused instead).
+Then it:
+1. acquires STOP ownership;
+2. stops the apps;
+3. runs **db-verify**, which requires **no other database session**;
+4. stops PostgreSQL;
+5. records `DORMANT` with the new fingerprint, **only after PostgreSQL is observed `Stopped`**.
 
-**Sequence, each persisted before the corresponding action:**
-
-1. Persists `DRAIN_REQUESTED` (only once preconditions are confirmed clear).
-2. Enables alert suppression (before touching anything — Part 59 explains the ~30-minute propagation caveat this ordering accounts for).
-3. Persists `STOPPING_APPLICATION`, deactivates frontend then backend revisions.
-4. Persists `STOPPING_DATABASE`, verifies no unsafe session, then stops PostgreSQL.
-5. **Persists `DORMANT` only after Postgres is confirmed genuinely `Stopped`** — never merely because the stop command itself returned success.
-
-**Verify:**
-
-```bash
-az postgres flexible-server show --resource-group rg-noetva-dev --name noetva-dev-eus2-pg --query state -o tsv
-```
-
-Expected, after Stop completes: `Stopped`.
+Any failure records `FAILED_STOP`. Ownership is never force-released over an unresolved intent.
 
 ---
 
 # PART 44 — Automatic shutdown (nightly sweep)
 
-**What it is:** a scheduled GitHub Actions workflow (`Noetva Nightly Lifecycle Sweep`, `08:00 UTC` by default) that stops any environment whose TTL has expired (or, for `dev` specifically, sweeps it every night regardless of TTL — dormant-by-default policy) — unless an active Hold or in-progress deployment blocks it.
+The sweep runs at 08:00 UTC (best-effort; GitHub schedules can be delayed, and **public-repository schedules are auto-disabled after 60 days without repository activity**).
 
-**Why you can trust it now, and what to still confirm:** an earlier version of this automation was, in effect, a permanent no-op — its "already DORMANT" check always fired against a table row that never actually reflected reality. That's fixed in the source you deployed. What you should still do once, manually: confirm a real scheduled or manually-dispatched run actually reads real persisted state and behaves correctly (Part 19 register) — **do not rely on cron timing being exact**; GitHub's own scheduling is documented as best-effort.
+It stops (by **calling** the Stop workflow) a READY/IN_USE environment whose TTL has expired or is absent, unless a hold or deployment applies. A `FAILED_*` or UNINITIALIZED environment makes the sweep **fail visibly** instead of being skipped.
+
+## PART 44a — Unknown outcomes and reconciliation
+
+If Status shows `condition=OUTCOME_UNKNOWN` (or a heartbeat alert reports it), **do nothing by hand**. Run **Reconcile Noetva Environment**, `action=reconcile-mutation`, `confirm=RECONCILE-<env>`. It proceeds only when all of these hold:
+- (a) the original run is completed;
+- (b) 10 minutes have passed since then;
+- (c) the target is in the same terminal state on two reads at least 5 minutes apart;
+- (d) the activity log shows no unfinished operation on it.
+
+It then records the observed outcome and marks the interrupted operation failed, so a normal Start/Stop can follow.
+
+**Disclosed limitation:** Azure itself does not fence these operations. The protocol relies on run completion, the settle period and observed terminal state.
 
 ---
 
-# PART 45 — PostgreSQL restart monitor
+# PART 45 — PostgreSQL restart monitor, heartbeat, and the interim procedure
 
-**Why it exists:** Azure's own documented behavior is that a *stopped* PostgreSQL Flexible Server can automatically restart after a maximum interval if never manually restarted. **Verify the current exact interval against Microsoft's own current documentation before relying on a specific number** — do not treat any single number as permanently fixed platform behavior; Noetva's own governance work independently confirmed a 7-day interval directly from Microsoft's documentation at the time it was written, and that's what `compute_db_auto_restart_risk_at` in source currently encodes, but re-check it.
+**Monitor (SOURCE-PROVEN).** Runs every 6 hours, best-effort. Azure restarts a stopped PostgreSQL server after 7 days.
+- **Re-stop:** the monitor re-stops on the first sighting within 12 hours of that 7-day risk (otherwise on the second sighting), and always for `FAILED_*` states. It does this only under CONTAINMENT ownership, so it can never stop PostgreSQL underneath an active Start, Deploy or Baseline.
+- **Abandoned operations:** it also contains operations abandoned past their deadline.
+- **Heartbeat:** each run posts a heartbeat through **this environment's** data collection rule, which stamps the environment itself.
+- **Alerts** email the operator when either:
+  - no successful heartbeat arrives for **13 hours**; or
+  - `OUTCOME_UNKNOWN` is reported.
 
-**How Noetva detects and handles it:** a daily scheduled workflow compares the live Postgres state against the persisted lifecycle state. If it finds Postgres unexpectedly `Ready` while the table says `DORMANT`, it does **not** alarm immediately — it records a `TRANSIENT_MAINTENANCE_SUSPECTED` classification (this is now durably remembered between runs, another part of the same earlier fix) and waits for the next scheduled run. If the *next* run still finds it `Ready`, that's a genuine anomaly — it safely re-stops Postgres and records `UNEXPECTED_RESTART`, unless a deployment happens to be in progress, in which case it defers rather than racing.
+**These are operating expectations, not guaranteed bounds.**
+
+**Escalation:**
+1. A heartbeat alert means the operator runs the interim procedure below within 24 hours and diagnoses the monitor.
+2. If the operator is unavailable, the NonProd **budget forecast alert** (H-14) is the backstop.
+3. If Azure Monitor is degraded, rely on GitHub run-failure emails and a weekly operator status review.
+
+**Interim procedure (H-2). Required for every environment whose monitor is not yet certified (Dev until V4, Demo until V4-DEMO):**
+
+```bash
+# [AZURE READ-ONLY] daily
+for e in dev demo; do echo "$e: $(az postgres flexible-server show -g rg-noetva-$e -n noetva-$e-eus2-pg --query state -o tsv)"; done
+# [AZURE MUTATION -- operator only, if a server shows Ready while it should be dormant]
+az postgres flexible-server stop -g rg-noetva-<env> -n noetva-<env>-eus2-pg
+```
+
+The next expected auto-restart after the 2026-12-02 manual stops is around **2026-12-09 07:05 UTC**.
 
 ---
 
@@ -1986,7 +2006,9 @@ Do this once, start to finish, before declaring DEV accepted:
 
 Track, over at least one full 24-hour active period and one full 24-hour dormant period: total resource-group cost, PostgreSQL's line specifically, ACR's fixed line, and the budget's forecast view. **Azure Cost Management data lags real usage — do not expect a same-day exact number**; expect it to finalize a day or two later.
 
-**Never report DEV as "$0 while dormant."** Postgres storage/backups, Basic ACR, and Log Analytics retention are non-zero even while fully DORMANT (Part 8's table).
+**Never report DEV as "$0 while dormant."** Postgres storage/backups, Basic ACR, Log Analytics retention and the Container Apps environment's load balancer and public IP are non-zero even while fully DORMANT (Part 8's table). The AZCO lifecycle plane adds a small cost (storage, heartbeat log alerts, typically ~$1–3/month for Dev, an ESTIMATE to be reconciled at V4/V8).
+
+Read costs by **UsageDate**, at least 72 hours after the day in question (ingestion latency). NonProd budgets (H-14) are **notifications, not spending caps**.
 
 ---
 
