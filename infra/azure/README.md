@@ -19,7 +19,8 @@ Everything below is a GitHub Actions "Run workflow" click. Only `dev` and `demo`
 **Guarantees enforced in source:**
 - Every Azure change runs under per-environment **ownership** with a write-ahead intent. Any failed, timed-out or interrupted change is an unknown outcome and blocks everything until reconciled from kind-specific evidence. Nothing is re-issued.
 - Expired ownership is taken over only with proof that the previous run completed and settled.
-- Start refuses unless the read-only **db-verify** content fingerprint equals the recorded one.
+- Start refuses unless the read-only **db-verify** content fingerprint equals the last trusted one.
+- A mismatch is kept as an unresolved integrity failure. No Stop, retry, recovery, containment, adoption or baseline can turn it into trust, but Stop still shuts the environment down safely. Resolving it needs a separately authorized governed reconciliation (guide Part 39a).
 - The restart monitor (every 6 h) posts a per-environment heartbeat and contains abandoned Start/Baseline or failed operations. It never stops a READY/IN_USE environment, and never contains an abandoned Stop.
 - Environments not yet adopted use the interim manual procedure in the deployment guide, Part 45a. It is retired at adoption.
 - The nightly sweep calls Stop for expired environments.

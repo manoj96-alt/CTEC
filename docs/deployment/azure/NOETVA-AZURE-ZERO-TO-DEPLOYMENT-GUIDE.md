@@ -1798,6 +1798,9 @@ Every Azure change (PostgreSQL start/stop, app start/stop, the verification job 
 **The data fingerprint.** Every Stop and every Start runs the read-only **db-verify** job inside the private network.
 - It computes a keyed content fingerprint of every table and every column.
 - Start refuses unless the fingerprint is **exactly equal** to the one recorded at the last Stop or Baseline. There is no waiver.
+- The recorded value is the **last trusted fingerprint**. Only two things can replace it:
+  - a Baseline of a never-fingerprinted adopted environment;
+  - the Stop **checkpoint** after a Start whose data verification passed (Part 39a).
 - Evidence contains hashes and counts only, never data.
 
 **Self-approval.** In this single-operator NonProd setup, approving your own run is **not independent review** (H-7).
@@ -1830,6 +1833,39 @@ Every Azure change (PostgreSQL start/stop, app start/stop, the verification job 
 If you never attest, the Start operation expires after **4 hours**. The restart monitor then **contains** it: it stops the apps and PostgreSQL and records `FAILED_START`.
 
 **Demo:** stays DORMANT during fundraising windows. Plan a Resume (I3) at least 2 hours ahead (H-13).
+
+## PART 39a — Data fingerprint mismatch (integrity failure)
+
+If a Start's db-verify result does **not** equal the last trusted fingerprint, the Start records `FAILED_START` with an **unresolved integrity failure**. A version, spec or verify-image change that needs governed reconciliation is treated the same way.
+
+What the row keeps:
+- the **last trusted fingerprint** (unchanged);
+- the verdict and the time;
+- the operation;
+- the observed content and schema HMACs;
+- the db-verify execution name. Its full evidence blob (HMACs and counts only, never data) stays in `verify-evidence-<env>`.
+
+**While it is unresolved:**
+- Start, Baseline, READY and the Stop state machine are all refused.
+- Workflow retries, cancellations, reconciliation, Stop recovery, monitor containment and adoption **cannot clear it** and cannot record a new fingerprint.
+- **Stop still shuts the environment down safely.** It stops the apps and PostgreSQL, and leaves `FAILED_START` and all evidence as they are. It never restarts PostgreSQL to fingerprint it.
+- The restart monitor keeps PostgreSQL stopped (it always re-stops `FAILED_*` states).
+
+**What to do:**
+1. Run Stop for a cost-safe shutdown.
+2. Treat it as an investigation (CDD-095 §13). Compare the evidence blobs, read-only.
+3. Resolving it needs a **separately authorized governed reconciliation**, for example a PITR restore under separate DB authorization.
+- There is **no waiver, force flag or automatic re-baseline**.
+- Never edit or delete the lifecycle row.
+
+**A Start that failed before its data was verified** (for example PostgreSQL did not become Ready, or db-verify could not run):
+- this is not an integrity failure;
+- the next Stop does **not** fingerprint the database;
+- it keeps the last trusted fingerprint, and the next Start verifies against it again.
+
+**A Start that failed after its data was verified** (the apps ran): run **Stop** before starting again. The Stop checkpoints the legitimately changed data as the new trusted fingerprint. A direct Start retry is refused, so legitimate changes are never reported as a false mismatch.
+
+**Baseline retry:** after `FAILED_BASELINE`, Baseline may be run again. It records only the *first* fingerprint and never replaces a trusted one.
 
 ---
 
@@ -1871,6 +1907,10 @@ Then it:
 3. runs **db-verify**, which requires **no other database session**;
 4. stops PostgreSQL;
 5. records `DORMANT` with the new fingerprint, **only after PostgreSQL is observed `Stopped`**.
+
+Steps 3 and 5 (the **checkpoint**) apply only to a verified data chain: READY/IN_USE, or a `FAILED_*` after a Start whose data verification passed. Otherwise:
+- **Unverified failed Start:** the Stop skips db-verify and keeps the last trusted fingerprint.
+- **Unresolved integrity failure:** the Stop only stops the apps and PostgreSQL, and leaves `FAILED_START` and the evidence (Part 39a).
 
 Any failure records `FAILED_STOP`. Ownership is never force-released over an unresolved intent.
 
@@ -1919,6 +1959,7 @@ Only `APPLIED` or `NOT_APPLIED` clears the condition and marks the interrupted o
 # PART 45 — PostgreSQL restart monitor, heartbeat, and the interim procedure
 
 **Monitor (SOURCE-PROVEN).** Runs every 6 hours, best-effort. Azure restarts a stopped PostgreSQL server after 7 days.
+- **Abandoned ownership on DORMANT** (an operation reached DORMANT but its release was lost): once that run is proven completed and no intent is unresolved, the monitor releases it without touching any resource, and the re-stop protection continues.
 - **Re-stop:** the monitor re-stops on the first sighting within 12 hours of that 7-day risk (otherwise on the second sighting), and always for `FAILED_*` states. It does this only under CONTAINMENT ownership, so it can never stop PostgreSQL underneath an active Start, Deploy or Baseline.
 - **Abandoned operations:** it contains only an abandoned Start/Baseline/`FAILED_*` operation past its deadline, and only after proving that operation's run completed.
   - It **never** stops a READY/IN_USE environment because a deployment was abandoned. It alerts, and you use `release-abandoned`.
