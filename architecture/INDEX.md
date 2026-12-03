@@ -136,6 +136,7 @@ CDD gate state is distinct from architecture-artifact lifecycle status.
 | CDD-032 Governed Ephemeral What-if Simulation over Source-Evidence Fitness Impact and Remediation | 1.0 | FROZEN | NOT STARTED | [Work order](../docs/cdd/CDD-032-Governed-Ephemeral-What-if-Simulation-over-Source-Evidence-Fitness-Impact-and-Remediation.md) · [Artifact authorization](../docs/cdd/CDD-032-Governed-Ephemeral-What-if-Simulation-over-Source-Evidence-Fitness-Impact-and-Remediation-Artifact-Authorization.md) |
 | CDD-033 Enterprise UX / Governed Product Experience (Gate X v1) | 1.0 | FROZEN | NOT STARTED | [Work order](../docs/cdd/CDD-033-Enterprise-UX-Governed-Product-Experience.md) · [Artifact authorization](../docs/cdd/CDD-033-Enterprise-UX-Governed-Product-Experience-Artifact-Authorization.md) |
 | CDD-034 Governed Evidence Fitness Exposure | 1.0 | FROZEN | NOT STARTED | [Work order](../docs/cdd/CDD-034-Governed-Evidence-Fitness-Exposure.md) · [Artifact authorization](../docs/cdd/CDD-034-Governed-Evidence-Fitness-Exposure-Artifact-Authorization.md) · [Frontend exposure authorization](../docs/cdd/CDD-034-Evidence-Fitness-Frontend-Exposure-Authorization.md) |
+| CDD-095 Noetva Azure Lifecycle Foundation, Deep Hibernation and Governed Resume | 1.0 | FROZEN | NOT STARTED | [Work order and artifact authorization](../docs/cdd/CDD-095-Noetva-Azure-Lifecycle-Foundation-Deep-Hibernation-and-Governed-Resume.md) |
 
 ## Historical review artifacts
 
