@@ -23,6 +23,9 @@ Everything below is a GitHub Actions "Run workflow" click. Only `dev` and `demo`
 - A mismatch is kept as an unresolved integrity failure. No Stop, retry, recovery, containment, adoption or baseline can turn it into trust, but Stop still shuts the environment down safely. Resolving it needs a separately authorized governed reconciliation (guide Part 39a).
 - The restart monitor (every 6 h) posts a per-environment heartbeat and contains abandoned Start/Baseline or failed operations. It never stops a READY/IN_USE environment, and never contains an abandoned Stop.
 - Environments not yet adopted use the interim manual procedure in the deployment guide, Part 45a. It is retired at adoption.
+- **CI/CD least privilege (CDD-096):** no Contributor anywhere. `id-cicd` has resource-scoped rights only on the backend/frontend apps, the migrate job (Demo: start-only on golden restore) and push on its registry. It can never touch the verification job, other identities, Key Vault, PostgreSQL or role assignments.
+- Every GitHub login is bound to the immutable repository subject and the exact workflow file on `main`.
+- The protected **state** table is written only by `id-lifecycle-<env>`; CI/CD and the verification executor use the separate **ownership** table. Guide Part 37a.
 - The nightly sweep calls Stop for expired environments.
 
 **Layout of the AZCO-I1 additions:**

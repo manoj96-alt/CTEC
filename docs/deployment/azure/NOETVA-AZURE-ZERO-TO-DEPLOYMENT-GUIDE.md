@@ -1773,6 +1773,67 @@ az deployment group create --resource-group rg-noetva-dev \
 
 ---
 
+# PART 37a — CI/CD least privilege and workload identity (CDD-096, P-1)
+
+**What changes (SOURCE; nothing is applied until the separately authorized runtime steps RT-P1-0…11):**
+- **No Contributor.** `noetva-<env>-eus2-id-cicd` loses its resource-group Contributor role. Its new rights:
+  - read-only on the resource group;
+  - update on the backend and frontend apps;
+  - update and start on the migrate job;
+  - start only on the Demo Golden-restore job;
+  - push/pull on the environment registry;
+  - write on the **ownership** table and read-only on the **state** table.
+- **Never granted:** the verification job, the bootstrap job, other identities, role assignments, Key Vault, PostgreSQL, network or ARM deployments. Templates: `infra/azure/cicd-authorization-main.bicep` and `modules/cicd-authorization.bicep`.
+- **Workflow-bound logins.** Every GitHub login is bound to the **immutable** repository subject plus the **exact workflow file on `main`** (`job_workflow_ref`). A workflow can only log in as the identities listed for it (CDD-096 §7.3).
+- **Two lifecycle tables per environment:**
+  - `noetvalifecycle<env>`: protected state (trusted fingerprint, integrity failure, READY evidence, reconciliation record). Written **only** by `id-lifecycle-<env>`.
+  - `noetvaownership<env>`: coordination.
+- **Named-secret Key Vault access.** `id-backend` can read only `ctec-database-url` and `ctec-runtime-handoff-key`; `id-migration` only `ctec-migration-database-url`. No workload identity can read `postgres-*` or the verification secrets.
+- **Staging and production:** no CI/CD Azure rights at all until a separate CDD authorizes them (fail closed).
+
+**Runtime transition (operator; each step separately authorized; Dev first, then Demo).** Details are in CDD-096 §17.
+1. Snapshot the current assignments, credentials, Key Vault and registry settings `[AZURE READ-ONLY]`.
+2. What-if, then deploy the role definitions `[AZURE MUTATION -- inert]`:
+   ```bash
+   az deployment sub what-if --location eastus2 -f infra/azure/cicd-authorization-main.bicep -p environments='["dev"]'
+   ```
+3. Add the workflow-bound credentials (Bicep), **then** set the repository OIDC template `[GITHUB MUTATION]`:
+   ```bash
+   gh api -X PUT repos/<owner>/<repo>/actions/oidc/customization/sub -F use_default=false \
+     -f 'include_claim_keys[]=repo' -f 'include_claim_keys[]=context' -f 'include_claim_keys[]=job_workflow_ref'
+   ```
+4. Create the **temporary** probe credential on `id-cicd` (subject for `azure-cicd-permission-probe.yml`). Run **Azure CI/CD Permission Probe**; every foreign login must fail.
+   - **STOP** if `job_workflow_ref` is absent or different from §7.1 of CDD-096.
+5. Assign the narrow roles **while Contributor still exists**, then remove Contributor by its exact assignment ID.
+6. Run the probe again. Optionally add `confirm=PROBE-SAME-IMAGE-<env>` to re-apply the current images; this decides the conditional grants C-1…C-3.
+   - The operator verifies the effective assignments (all scopes, including inherited):
+     ```bash
+     az role assignment list --assignee <id-cicd principal> --all --include-inherited -o json > a.json
+     python3 infra/azure/cicd/evaluate_permissions.py assignments --environment dev --assignments-json "$(cat a.json)"
+     ```
+   - Negative tests that could otherwise touch a protected resource run only against **disposable probe resources**, deleted afterwards.
+7. Key Vault: add the named-secret grants → restart one backend revision → `/health` 200 and unauthenticated 401 → remove the vault-scope grants → verify again.
+8. Remove the old name-based credentials and the temporary probe credential.
+
+**Verification image (CDD-095 RT-5b).** Push it, record its **digest**, and use only `<registry>/<repo>@sha256:<digest>` everywhere. The lifecycle refuses any other `NOETVA_VERIFY_IMAGE`. Then lock it `[AZURE MUTATION -- operator]`:
+```bash
+az acr repository update --name noetva<env>eus2acr --image <repo>@sha256:<digest> --write-enabled false --delete-enabled false
+```
+CI/CD (AcrPush) cannot delete, unlock, or read registry credentials.
+
+**Rollback (operator, per environment; report every use):**
+- RBAC: `az role assignment create --assignee-object-id <id-cicd principal> --assignee-principal-type ServicePrincipal --role Contributor --scope <rg id>`.
+- Key Vault: re-create the vault-scope Key Vault Secrets User for `id-backend` / `id-migration`.
+- OIDC: `gh api -X PUT repos/<owner>/<repo>/actions/oidc/customization/sub -F use_default=true`.
+
+**Never:**
+- grant a temporary Contributor to work around a missing permission. A denial names the action; anything other than C-1…C-3 needs a CDD amendment.
+- edit the state table by hand.
+
+**Hibernation/Resume (I3).** Deleting the application tier deletes its resource-scoped role assignments. Resume must stop at an operator checkpoint, re-apply exactly the CDD-096 and CDD-095 assignments for that environment, and pass the probe before READY. The hibernation identity never holds role-assignment rights.
+
+---
+
 # PART 38 — Lifecycle control, explained (CDD-095 AZCO-I1)
 
 **Status labels used in Parts 38–45:**
