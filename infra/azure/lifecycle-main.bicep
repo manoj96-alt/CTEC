@@ -6,7 +6,8 @@
 // own later authorization; staging/prod are rejected):
 //   * id-lifecycle-<env>, id-verify-exec-<env> (rg-noetva-lifecycle) and
 //     id-dbverify-<env> (environment RG), each federated/assigned per env;
-//   * table noetvalifecycle<env> and container verify-evidence-<env> with
+//   * tables noetvalifecycle<env> (protected state) and noetvaownership<env>
+//     (coordination; CDD-096 s.9) and container verify-evidence-<env> with
 //     exact-object RBAC (B-02);
 //   * heartbeat DCR + alerts (s.16).
 // The verify-job Deny policy (verify-job-policy.bicep, RT-5a) and the job
@@ -19,6 +20,9 @@ metadata description = 'AZCO lifecycle control plane -- per-environment state, i
 param location string = 'eastus2'
 param namePrefix string = 'noetva-lifecycle-eus2'
 param githubRepository string
+
+@description('Immutable GitHub OIDC subject prefix of this repository (CDD-096 s.7.1). Public metadata, not a secret.')
+param githubOidcSubjectPrefix string = 'repo:manoj96-alt@65677204/CTEC@1325924161'
 
 @description('Lifecycle-managed environments to provision. Subset of dev, demo. Dev-only at I1-RT.')
 param environments array = ['dev']
@@ -51,6 +55,7 @@ module identity 'modules/lifecycle-identity.bicep' = {
     location: location
     tags: tags
     githubRepository: githubRepository
+    githubOidcSubjectPrefix: githubOidcSubjectPrefix
     environments: environments
   }
 }
@@ -63,6 +68,7 @@ module verifyExec 'modules/verify-exec-identity.bicep' = {
     location: location
     tags: tags
     githubRepository: githubRepository
+    githubOidcSubjectPrefix: githubOidcSubjectPrefix
     environments: environments
   }
 }
@@ -107,6 +113,7 @@ module storage 'modules/lifecycle-state-storage.bicep' = {
     tags: tags
     logAnalyticsWorkspaceId: heartbeat.outputs.workspaceId
     tableWriterRoleId: identity.outputs.tableWriterRoleId
+    tableReaderRoleId: identity.outputs.tableReaderRoleId
     evidenceReaderRoleId: identity.outputs.evidenceReaderRoleId
     evidenceCreatorRoleId: identity.outputs.evidenceCreatorRoleId
     environmentPrincipals: [for (env, i) in environments: {

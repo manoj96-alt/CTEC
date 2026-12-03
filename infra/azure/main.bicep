@@ -103,6 +103,9 @@ param alertEmail string
 param githubRepository string
 param githubEnvironmentName string
 
+@description('Immutable GitHub OIDC subject prefix of this repository (CDD-096 s.7.1). Public metadata (owner and repository IDs), not a secret.')
+param githubOidcSubjectPrefix string = 'repo:manoj96-alt@65677204/CTEC@1325924161'
+
 resource rg 'Microsoft.Resources/resourceGroups@2023-07-01' = {
   name: 'rg-noetva-${environmentName}'
   location: location
@@ -154,6 +157,7 @@ module resources 'resources.bicep' = {
     alertEmail: alertEmail
     githubRepository: githubRepository
     githubEnvironmentName: githubEnvironmentName
+    githubOidcSubjectPrefix: githubOidcSubjectPrefix
   }
 }
 
