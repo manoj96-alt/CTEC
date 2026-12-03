@@ -11,18 +11,23 @@ import pytest
 from ownership import (
     LEASE,
     OPERATION_DEADLINE,
+    RECONCILE_SETTLE,
     SKEW,
     Condition,
     Ownership,
     OwnerKind,
     OwnershipRefused,
+    PendingMutation,
     ReconcileEvidence,
+    TakeoverEvidence,
+    Verdict,
     acquire,
     can_takeover,
     continue_operation,
-    evaluate_reconcile,
     from_entity,
     mark_unknown,
+    reconcile_outcome,
+    record_detail,
     record_intent,
     record_outcome,
     release,
@@ -65,19 +70,53 @@ def test_lease_expiry_alone_does_not_let_containment_take_a_start_before_its_dea
     assert not ok and "protected until its deadline" in reason
 
 
-def test_containment_may_take_a_start_only_after_its_deadline_and_with_no_pending_intent():
+def done(at):  # evidence that the previous owner's run completed at `at`
+    return TakeoverEvidence(True, at)
+
+
+def test_containment_may_take_a_start_only_after_its_deadline_with_completed_run_evidence_and_no_intent():
     row = owned(OwnerKind.START)
     late = T0 + OPERATION_DEADLINE[OwnerKind.START] + timedelta(seconds=1)
-    assert can_takeover(row, OwnerKind.CONTAINMENT, late)[0]
+    assert can_takeover(row, OwnerKind.CONTAINMENT, late, done(T0))[0]
     with_intent = record_intent(row, operation_id="op-start", fencing_token=1, mutation_id="m1", kind="pg_start", target="pg", now=T0)
-    ok, reason = can_takeover(with_intent, OwnerKind.CONTAINMENT, late + timedelta(days=30))
+    ok, reason = can_takeover(with_intent, OwnerKind.CONTAINMENT, late + timedelta(days=30), done(T0))
     assert not ok and "unresolved mutation intent" in reason
+
+
+# ---- F4/F5: expiry alone never transfers authority -------------------------
+
+@pytest.mark.parametrize("kind", [OwnerKind.START, OwnerKind.STOP, OwnerKind.DEPLOY, OwnerKind.CONTAINMENT, OwnerKind.BASELINE])
+def test_takeover_of_an_expired_owner_requires_completed_and_settled_run_evidence(kind):
+    row = owned(kind)
+    far = T0 + timedelta(days=3)
+    taker = OwnerKind.STOP if kind in (OwnerKind.STOP,) else OwnerKind.CONTAINMENT
+    for evidence in (None, TakeoverEvidence(None, None), TakeoverEvidence(False, T0), TakeoverEvidence(True, None),
+                     TakeoverEvidence(True, far - RECONCILE_SETTLE + timedelta(seconds=1))):
+        ok, reason = can_takeover(row, taker, far, evidence)
+        assert not ok and "takeover refused" in reason, (kind, evidence)
+    assert can_takeover(row, taker, far, done(T0))[0]
+
+
+def test_completed_run_evidence_does_not_bypass_an_active_lease_or_deadline():
+    row = owned(OwnerKind.START)
+    assert not can_takeover(row, OwnerKind.CONTAINMENT, T0 + timedelta(minutes=1), done(T0 - timedelta(hours=1)))[0]
+    before_deadline = T0 + LEASE + SKEW + timedelta(minutes=5)
+    assert not can_takeover(row, OwnerKind.CONTAINMENT, before_deadline, done(T0 - timedelta(hours=1)))[0]
+
+
+def test_abandoned_stop_can_only_be_recovered_by_stop_with_evidence():
+    row = owned(OwnerKind.STOP)
+    late = T0 + OPERATION_DEADLINE[OwnerKind.STOP] + LEASE
+    assert not can_takeover(row, OwnerKind.CONTAINMENT, late, done(T0))[0]
+    assert not can_takeover(row, OwnerKind.STOP, late, None)[0]
+    assert can_takeover(row, OwnerKind.STOP, late, done(T0))[0]
 
 
 def test_stale_owner_is_fenced_out_after_takeover():
     row = owned(OwnerKind.CONTAINMENT)
     late = T0 + OPERATION_DEADLINE[OwnerKind.CONTAINMENT] + LEASE
-    taken = acquire(row, operation_id="op-new", kind=OwnerKind.STOP, actor="b", run_id="2", run_attempt="1", now=late)
+    taken = acquire(row, operation_id="op-new", kind=OwnerKind.STOP, actor="b", run_id="2", run_attempt="1", now=late,
+                    takeover_evidence=done(T0))
     with pytest.raises(OwnershipRefused):
         validate(taken, operation_id="op-start", fencing_token=1, now=late)
     with pytest.raises(OwnershipRefused):
@@ -127,32 +166,105 @@ def test_second_intent_refused_while_one_pending():
         record_intent(row, operation_id="op-start", fencing_token=1, mutation_id="m2", kind="b", target="t", now=T0)
 
 
-def test_reconcile_prerequisites_fail_closed_on_every_unknown_input():
-    good = ReconcileEvidence(True, T0, "Stopped", T0 + timedelta(minutes=11), "Stopped", T0 + timedelta(minutes=17), 0)
-    now = T0 + timedelta(minutes=20)
-    assert evaluate_reconcile(good, now) == []
-    variants = [
-        good.__class__(None, *list(good.__dict__.values())[1:]),
-        good.__class__(False, *list(good.__dict__.values())[1:]),
-        good.__class__(True, T0 + timedelta(minutes=15), *list(good.__dict__.values())[2:]),
-        good.__class__(True, T0, "Stopping", good.target_state_first_at, "Stopping", good.target_state_second_at, 0),
-        good.__class__(True, T0, "Stopped", good.target_state_first_at, "Ready", good.target_state_second_at, 0),
-        good.__class__(True, T0, "Stopped", T0 + timedelta(minutes=11), "Stopped", T0 + timedelta(minutes=12), 0),
-        good.__class__(True, T0, "Stopped", good.target_state_first_at, "Stopped", good.target_state_second_at, None),
-        good.__class__(True, T0, "Stopped", good.target_state_first_at, "Stopped", good.target_state_second_at, 1),
-    ]
-    for v in variants:
-        assert evaluate_reconcile(v, now), v
+# ---- F2/F3: kind-specific reconciliation ------------------------------------
+
+DONE = T0 - timedelta(hours=1)
+NOW = T0 + timedelta(minutes=20)
 
 
-def test_resolve_unknown_clears_only_with_full_evidence():
+def ev(first, second=None, *, completed=True, completed_at=DONE, gap=timedelta(minutes=6), nonterminal=0, starts=None):
+    second = first if second is None else second
+    return ReconcileEvidence(completed, completed_at, T0, first, T0 + gap, second, nonterminal, starts)
+
+
+def pend(kind, **kw):
+    return PendingMutation("m1", kind, "target", T0 - timedelta(minutes=30), **kw)
+
+
+@pytest.mark.parametrize("kind,obs,verdict", [
+    ("pg_start", {"state": "Ready"}, Verdict.APPLIED),
+    ("pg_start", {"state": "Stopped"}, Verdict.NOT_APPLIED),
+    ("pg_start", {"state": "Starting"}, Verdict.AMBIGUOUS),
+    ("pg_stop", {"state": "Stopped"}, Verdict.APPLIED),
+    ("pg_stop", {"state": "Ready"}, Verdict.NOT_APPLIED),
+    ("pg_stop", {"state": "Stopping"}, Verdict.AMBIGUOUS),
+    ("app_start", {"runningStatus": "Running"}, Verdict.APPLIED),   # F2: Running is the terminal success of a start
+    ("app_start", {"runningStatus": "Stopped"}, Verdict.NOT_APPLIED),
+    ("app_start", {"runningStatus": "Progressing"}, Verdict.AMBIGUOUS),
+    ("app_stop", {"runningStatus": "Stopped"}, Verdict.APPLIED),
+    ("app_stop", {"runningStatus": "Running"}, Verdict.NOT_APPLIED),
+    ("unknown_kind", {"state": "Ready"}, Verdict.AMBIGUOUS),
+])
+def test_state_kinds_are_operation_specific(kind, obs, verdict):
+    assert reconcile_outcome(pend(kind), ev(obs), NOW)[0] is verdict
+
+
+@pytest.mark.parametrize("kind", ["app_update", "job_update"])
+def test_update_reconciliation_compares_configuration_not_only_provisioning(kind):
+    p = pend(kind, expected="img@sha256:new", prior="img@sha256:old")
+    assert reconcile_outcome(p, ev({"image": "img@sha256:new", "provisioningState": "Succeeded"}), NOW)[0] is Verdict.APPLIED
+    assert reconcile_outcome(p, ev({"image": "img@sha256:old", "provisioningState": "Succeeded"}), NOW)[0] is Verdict.NOT_APPLIED
+    assert reconcile_outcome(p, ev({"image": "img@sha256:old", "provisioningState": "Failed"}), NOW)[0] is Verdict.NOT_APPLIED
+    # terminal provisioning alone is insufficient
+    assert reconcile_outcome(p, ev({"image": "img@sha256:other", "provisioningState": "Succeeded"}), NOW)[0] is Verdict.AMBIGUOUS
+    assert reconcile_outcome(p, ev({"image": "img@sha256:new", "provisioningState": "Updating"}), NOW)[0] is Verdict.AMBIGUOUS
+    assert reconcile_outcome(p, ev({"image": "img@sha256:new", "provisioningState": "Failed"}), NOW)[0] is Verdict.AMBIGUOUS
+    assert reconcile_outcome(pend(kind), ev({"image": "x", "provisioningState": "Succeeded"}), NOW)[0] is Verdict.AMBIGUOUS
+
+
+def ex(name, status, minutes_after_intent):
+    return {"name": name, "status": status, "startTime": (T0 - timedelta(minutes=30) + timedelta(minutes=minutes_after_intent)).isoformat()}
+
+
+@pytest.mark.parametrize("kind", ["verify_job_start", "migration_job_start", "golden_restore_start"])
+def test_job_start_reconciliation_is_execution_specific(kind):
+    old = ex("old", "Succeeded", -60)
+    assert reconcile_outcome(pend(kind, execution="e1"), ev({"executions": [old, ex("e1", "Failed", 1)]}), NOW) == (Verdict.APPLIED, "execution e1 ended Failed")
+    assert reconcile_outcome(pend(kind, execution="e1"), ev({"executions": [ex("e1", "Running", 1)]}), NOW)[0] is Verdict.AMBIGUOUS
+    assert reconcile_outcome(pend(kind, execution="e1"), ev({"executions": [ex("e2", "Succeeded", 1)]}), NOW)[0] is Verdict.AMBIGUOUS
+    assert reconcile_outcome(pend(kind), ev({"executions": [old, ex("e9", "Succeeded", 2)]}), NOW)[0] is Verdict.APPLIED
+    assert reconcile_outcome(pend(kind), ev({"executions": [ex("a", "Succeeded", 1), ex("b", "Succeeded", 2)]}), NOW)[0] is Verdict.AMBIGUOUS
+    assert reconcile_outcome(pend(kind), ev({"executions": [old]}, starts=0), NOW)[0] is Verdict.NOT_APPLIED
+    assert reconcile_outcome(pend(kind), ev({"executions": [old]}, starts=None), NOW)[0] is Verdict.AMBIGUOUS
+    assert reconcile_outcome(pend(kind), ev({"executions": [old]}, starts=1), NOW)[0] is Verdict.AMBIGUOUS
+    assert reconcile_outcome(pend(kind), ev(None), NOW)[0] is Verdict.AMBIGUOUS
+
+
+def test_common_reconcile_prerequisites_fail_closed():
+    good = {"state": "Stopped"}
+    for e in (ev(good, completed=None), ev(good, completed=False), ev(good, completed_at=NOW - timedelta(minutes=5)),
+              ev(good, gap=timedelta(minutes=4)), ev(good, {"state": "Ready"}), ev(good, nonterminal=None), ev(good, nonterminal=1),
+              ReconcileEvidence(True, DONE, T0, None, T0 + timedelta(minutes=6), good, 0)):
+        assert reconcile_outcome(pend("pg_stop"), e, NOW)[0] is Verdict.AMBIGUOUS, e
+
+
+def test_resolve_unknown_clears_only_on_a_definite_verdict_and_never_reissues():
     row = mark_unknown(record_intent(owned(), operation_id="op-start", fencing_token=1, mutation_id="m1", kind="pg_stop", target="pg", now=T0), now=T0)
-    bad = ReconcileEvidence(True, T0, "Stopping", T0, "Stopping", T0, 0)
     with pytest.raises(OwnershipRefused):
-        resolve_unknown(row, evidence=bad, observed_outcome="Stopped", now=T0 + timedelta(hours=1))
-    good = ReconcileEvidence(True, T0, "Stopped", T0 + timedelta(minutes=11), "Stopped", T0 + timedelta(minutes=17), 0)
-    cleared = resolve_unknown(row, evidence=good, observed_outcome="Stopped", now=T0 + timedelta(minutes=20))
-    assert cleared.condition is Condition.CLEAR and cleared.pending is None and not cleared.held
+        resolve_unknown(row, evidence=ev({"state": "Stopping"}), now=NOW)
+    cleared, verdict, _ = resolve_unknown(row, evidence=ev({"state": "Stopped"}), now=NOW)
+    assert verdict is Verdict.APPLIED and cleared.condition is Condition.CLEAR and cleared.pending is None and not cleared.held
+    assert cleared.takeover_from == "RECONCILED:pg_stop:APPLIED"
+    with pytest.raises(OwnershipRefused):
+        resolve_unknown(owned(), evidence=ev({"state": "Stopped"}), now=NOW)
+
+
+def test_update_intents_must_record_expected_and_prior_configuration():
+    with pytest.raises(OwnershipRefused):
+        record_intent(owned(), operation_id="op-start", fencing_token=1, mutation_id="m", kind="app_update", target="a", now=T0)
+    row = record_intent(owned(), operation_id="op-start", fencing_token=1, mutation_id="m", kind="app_update", target="a", now=T0,
+                        expected="new", prior="old")
+    assert row.pending.expected == "new" and row.pending.prior == "old"
+
+
+def test_execution_and_correlation_detail_bound_to_the_pending_intent():
+    row = record_intent(owned(), operation_id="op-start", fencing_token=1, mutation_id="m", kind="verify_job_start", target="j", now=T0)
+    row = record_detail(row, operation_id="op-start", fencing_token=1, mutation_id="m", correlation="c-1")
+    row = record_detail(row, operation_id="op-start", fencing_token=1, mutation_id="m", execution="e-1")
+    assert (row.pending.correlation, row.pending.execution) == ("c-1", "e-1")
+    with pytest.raises(OwnershipRefused):
+        record_detail(row, operation_id="op-start", fencing_token=1, mutation_id="other", execution="x")
+    assert from_entity(to_entity(row)) == row
 
 
 def test_continuation_requires_same_operation_and_bumps_token():

@@ -270,3 +270,59 @@ def test_monitor_failed_states_unknown_state_and_ok_paths():
     assert classify_postgres(row(S.DORMANT), "Stopped", NOW) is MonitorVerdict.OK
     assert classify_postgres(row(S.READY), "Ready", NOW) is MonitorVerdict.OK
     assert classify_postgres(row(S.DORMANT, db_auto_restart_risk_at=None), "Ready", NOW) is MonitorVerdict.RESTOP
+
+
+# ---- F5: abandoned operations never stop an active environment ------------------
+
+from lifecycle_controller import AbandonedAction, abandoned_operation_action  # noqa: E402
+
+
+@pytest.mark.parametrize("state", [S.READY, S.IN_USE, S.DORMANT])
+def test_abandoned_operation_on_a_steady_environment_only_alerts(state):
+    assert abandoned_operation_action(state, deadline_passed=True, intent_unresolved=False) is AbandonedAction.ALERT_STEADY_ENVIRONMENT
+
+
+@pytest.mark.parametrize("state", [S.DRAIN_REQUESTED, S.STOPPING_APPLICATION, S.STOPPING_VERIFYING_DATA, S.STOPPING_DATABASE])
+def test_abandoned_stop_is_routed_to_governed_stop_recovery(state):
+    assert abandoned_operation_action(state, deadline_passed=True, intent_unresolved=False) is AbandonedAction.ALERT_STOP_RECOVERY
+
+
+@pytest.mark.parametrize("state", [S.START_REQUESTED, S.STARTING_DATABASE, S.STARTING_VERIFYING_DATA, S.STARTING_APPLICATION,
+                                   S.VERIFYING, S.START_AWAITING_AUTH_ATTESTATION, S.BASELINE_REQUESTED, S.BASELINE_VERIFYING_DATA,
+                                   S.FAILED_START, S.FAILED_STOP, S.FAILED_BASELINE])
+def test_only_non_steady_abandoned_operations_are_contained(state):
+    assert abandoned_operation_action(state, deadline_passed=True, intent_unresolved=False) is AbandonedAction.CONTAIN
+    assert abandoned_operation_action(state, deadline_passed=True, intent_unresolved=True) is AbandonedAction.ALERT_UNRESOLVED_INTENT
+    assert abandoned_operation_action(state, deadline_passed=False, intent_unresolved=False) is AbandonedAction.NONE
+
+
+# ---- F7: execution-specific start-caller evidence ----------------------------------
+
+from lifecycle_cli import evaluate_start_correlation  # noqa: E402
+
+JOB = "/subscriptions/s/resourceGroups/rg-noetva-dev/providers/Microsoft.App/jobs/noetva-dev-eus2-db-verify"
+EXEC = "exec-principal"
+
+
+def start_event(corr, status="Succeeded", caller=EXEC, resource=JOB):
+    return {"operationName": {"value": "Microsoft.App/jobs/start/action"}, "resourceId": resource,
+            "correlationId": corr, "status": {"value": status}, "caller": caller}
+
+
+def test_start_correlation_accepts_only_this_executions_correlated_executor_start():
+    ok = [start_event("c1", "Started"), start_event("c1", "Succeeded")]
+    assert evaluate_start_correlation(ok, job_id=JOB, correlation_id="c1", executor_principal_id=EXEC) == []
+
+
+@pytest.mark.parametrize("activity,corr", [
+    ([], "c1"),                                                            # missing (not ingested / not preserved)
+    ([start_event("c1")], ""),                                             # no recorded correlation
+    ([start_event("c2")], "c1"),                                           # only someone else's start
+    ([start_event("c1", caller="id-cicd-principal")], "c1"),               # wrong caller
+    ([start_event("c1"), start_event("c1", caller="other")], "c1"),        # ambiguous callers
+    ([start_event("c1"), start_event("c2", caller="id-cicd-principal")], "c1"),  # conflicting second start
+    ([start_event("c1", "Failed")], "c1"),                                 # start not successful
+    ([start_event("c1", resource=JOB + "x")], "c1"),                       # a different job
+])
+def test_start_correlation_rejects_missing_ambiguous_or_conflicting_evidence(activity, corr):
+    assert evaluate_start_correlation(activity, job_id=JOB, correlation_id=corr, executor_principal_id=EXEC)

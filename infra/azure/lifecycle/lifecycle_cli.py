@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 
 import ownership as own
 from lifecycle_controller import (
+    AbandonedAction,
     AdoptionEvidence,
     FingerprintVerdict,
     LifecycleRow,
@@ -29,6 +30,7 @@ from lifecycle_controller import (
     StopPreconditions,
     TransitionRefused,
     Uninitialized,
+    abandoned_operation_action,
     apply_transition,
     baseline_allowed,
     can_extend,
@@ -112,9 +114,10 @@ def cmd_apply_transition(a) -> dict:
     updates: dict = {"operation_id": a.operation_id, "last_operation_kind": a.operation_kind}
     if a.ttl_expires_at:
         updates["ttl_expires_at"] = parse_timestamp(a.ttl_expires_at)
-    if a.target == LifecycleState.DORMANT.value and a.pg_stopped_at:
-        stopped = parse_timestamp(a.pg_stopped_at)
-        updates.update(pg_stopped_at=stopped, db_auto_restart_risk_at=compute_db_auto_restart_risk_at(stopped),
+    if a.target == LifecycleState.DORMANT.value:
+        stopped = parse_timestamp(a.pg_stopped_at) if a.pg_stopped_at else None
+        # Unknown stop time is pessimistic (as for adoption): risk "now".
+        updates.update(pg_stopped_at=stopped, db_auto_restart_risk_at=compute_db_auto_restart_risk_at(stopped) if stopped else _now(),
                        pg_monitor_state=None, pg_monitor_observed_at=None, ttl_expires_at=None)
     if a.fingerprint_evidence_json:
         updates.update(_fingerprint_fields(json.loads(a.fingerprint_evidence_json), a.verify_image, a.baseline_origin))
@@ -124,7 +127,7 @@ def cmd_apply_transition(a) -> dict:
         updates["verify_execution_name"] = a.verify_execution_name
     elif a.target in (LifecycleState.START_REQUESTED.value, LifecycleState.DRAIN_REQUESTED.value):
         updates["verify_execution_name"] = None
-    new = replace(new, **{k: v for k, v in updates.items() if v is not None or k.startswith(("pg_monitor", "ttl", "verify_execution"))})
+    new = replace(new, **{k: v for k, v in updates.items() if v is not None or k.startswith(("pg_monitor", "ttl", "verify_execution", "pg_stopped", "db_auto"))})
     return {"entity": row_to_entity(new), "etag": row.etag}
 
 
@@ -290,13 +293,22 @@ def _own_out(row: own.Ownership, prior: dict) -> dict:
             "operationId": row.owner_operation_id}
 
 
+def _ts(value: str | None) -> datetime | None:
+    return parse_timestamp(value) if value else None
+
+
 def cmd_ownership(a) -> dict:
     prior = _load(a.ownership_row_json)
     row, now = own.from_entity(prior), _now()
     op, token = a.operation_id, int(a.fencing_token or 0)
     action = a.action
     if action == "acquire":
-        new = own.acquire(row, operation_id=op, kind=own.OwnerKind(a.kind), actor=a.actor, run_id=a.run_id, run_attempt=a.run_attempt, now=now)
+        te = None
+        if a.takeover_evidence_json:
+            t = json.loads(a.takeover_evidence_json)
+            te = own.TakeoverEvidence(t.get("priorRunCompleted"), _ts(t.get("priorRunCompletedAt")))
+        new = own.acquire(row, operation_id=op, kind=own.OwnerKind(a.kind), actor=a.actor, run_id=a.run_id,
+                          run_attempt=a.run_attempt, now=now, takeover_evidence=te)
     elif action == "continue":
         new = own.continue_operation(row, operation_id=op, actor=a.actor, run_id=a.run_id, run_attempt=a.run_attempt, now=now)
     elif action == "validate":
@@ -305,7 +317,11 @@ def cmd_ownership(a) -> dict:
     elif action == "renew":
         new = own.renew(row, operation_id=op, fencing_token=token, now=now)
     elif action == "intent":
-        new = own.record_intent(row, operation_id=op, fencing_token=token, mutation_id=a.mutation_id, kind=a.mutation_kind, target=a.target, now=now)
+        new = own.record_intent(row, operation_id=op, fencing_token=token, mutation_id=a.mutation_id, kind=a.mutation_kind,
+                                target=a.target, now=now, expected=a.expected, prior=a.prior)
+    elif action == "detail":
+        new = own.record_detail(row, operation_id=op, fencing_token=token, mutation_id=a.mutation_id,
+                                execution=a.execution, correlation=a.correlation)
     elif action == "outcome":
         new = own.record_outcome(row, operation_id=op, fencing_token=token, mutation_id=a.mutation_id)
     elif action == "unknown":
@@ -315,19 +331,35 @@ def cmd_ownership(a) -> dict:
     elif action == "reconcile":
         e = json.loads(a.evidence_json)
         ev = own.ReconcileEvidence(
-            e.get("priorRunCompleted"), parse_timestamp(e["priorRunCompletedAt"]) if e.get("priorRunCompletedAt") else None,
-            e.get("targetStateFirst"), parse_timestamp(e["targetStateFirstAt"]) if e.get("targetStateFirstAt") else None,
-            e.get("targetStateSecond"), parse_timestamp(e["targetStateSecondAt"]) if e.get("targetStateSecondAt") else None,
-            e.get("activityLogNonTerminalOps"))
-        new = own.resolve_unknown(row, evidence=ev, observed_outcome=e.get("targetStateSecond") or "?", now=now)
+            e.get("priorRunCompleted"), _ts(e.get("priorRunCompletedAt")),
+            _ts(e.get("firstAt")), e.get("first"), _ts(e.get("secondAt")), e.get("second"),
+            e.get("activityNonTerminalOps"), e.get("activityStartEvents"))
+        new, verdict, detail = own.resolve_unknown(row, evidence=ev, now=now)
+        out = _own_out(new, prior)
+        out.update({"verdict": verdict.value, "detail": detail})
+        return out
     elif action == "status":
         return {"held": row.held, "condition": row.condition.value, "pending": row.pending is not None,
-                "ownerKind": row.owner_kind.value if row.owner_kind else None, "unknownAlertDue": own.unknown_alert_due(row, now),
-                # A-04: an operation abandoned past its deadline is contained by the monitor.
-                "deadlinePassed": bool(row.held and row.operation_deadline_at and now > row.operation_deadline_at)}
+                "ownerKind": row.owner_kind.value if row.owner_kind else None, "ownerRunId": row.owner_run_id,
+                "ownerOperationId": row.owner_operation_id, "unknownAlertDue": own.unknown_alert_due(row, now),
+                "deadlinePassed": bool(row.held and row.operation_deadline_at and now > row.operation_deadline_at),
+                "leaseExpired": bool(row.held and row.lease_expires_at and now > row.lease_expires_at + own.SKEW)}
     else:
         raise ValueError(f"unknown ownership action {action}")
     return _own_out(new, prior)
+
+
+def cmd_abandoned_action(a) -> dict:
+    """F5: what (if anything) the monitor may do about an abandoned operation."""
+    data = _load(a.current_row_json)
+    if not data:
+        return {"action": AbandonedAction.NONE.value}
+    row = row_from_entity(a.environment, data)
+    o = own.from_entity(_load(a.ownership_row_json))
+    now = _now()
+    deadline_passed = bool(o.held and o.operation_deadline_at and now > o.operation_deadline_at)
+    unresolved = o.pending is not None or o.condition is own.Condition.OUTCOME_UNKNOWN
+    return {"action": abandoned_operation_action(row.state, deadline_passed=deadline_passed, intent_unresolved=unresolved).value}
 
 
 # ---- verification-job execution contract (CDD-095 section 13.5) ------------------
@@ -376,11 +408,44 @@ def cmd_verify_contract(a) -> dict:
     return {"contractSha256": actual}
 
 
+START_ACTION = "microsoft.app/jobs/start/action"
+
+
+def evaluate_start_correlation(activity: list[dict], *, job_id: str, correlation_id: str, executor_principal_id: str) -> list[str]:
+    """F7: the start of THIS execution is proven only through the ARM
+    correlation ID the executor itself supplied when starting it. Every start
+    of this job recorded since the intent must carry that correlation and the
+    executor as caller; anything missing, extra or conflicting is rejected.
+    Whether ARM preserves a client-supplied correlation ID is
+    RUNTIME-UNPROVEN until V4 (V4 STOPs if it cannot be demonstrated)."""
+    if not correlation_id:
+        return ["no correlation ID was recorded for this execution"]
+    starts = [e for e in activity
+              if ((e.get("operationName") or {}).get("value") or "").lower() == START_ACTION
+              and (e.get("resourceId") or "").lower() == job_id.lower()]
+    mine = [e for e in starts if e.get("correlationId") == correlation_id]
+    others = [e for e in starts if e.get("correlationId") != correlation_id]
+    reasons = []
+    if not mine:
+        reasons.append("no activity-log start event carries this execution's correlation ID")
+    if any(((e.get("status") or {}).get("value")) == "Failed" for e in mine):
+        reasons.append("this execution's start is recorded as Failed")
+    if not any(((e.get("status") or {}).get("value")) == "Succeeded" for e in mine):
+        reasons.append("this execution's start is not recorded as Succeeded")
+    callers = {(e.get("caller") or "").lower() for e in mine if e.get("caller")}
+    if callers != {executor_principal_id.lower()}:
+        reasons.append("the correlated start caller is missing, ambiguous or not the verify executor")
+    if others:
+        reasons.append(f"{len({e.get('correlationId') for e in others})} other start(s) of this job since the intent (ambiguous)")
+    return reasons
+
+
 def cmd_verify_accept(a) -> dict:
     """E4: evidence is accepted only if the job definition still matches the
     pinned contract, the EXECUTION template equals the definition template
-    (no start-time override), the execution succeeded, it was started by the
-    executor principal, and the evidence names this execution."""
+    (no start-time override), the execution succeeded, its start is bound to
+    the executor through the execution's own correlation ID (F7), and the
+    evidence names this execution."""
     job = json.loads(a.job_json)
     contract = canonical_contract(job)
     execution = json.loads(a.execution_json)
@@ -392,8 +457,10 @@ def cmd_verify_accept(a) -> dict:
         reasons.append("execution template differs from the contract (start-time override)")
     if (execution.get("properties") or {}).get("status") != "Succeeded":
         reasons.append("execution did not succeed")
-    if not a.start_caller or a.start_caller.lower() != a.executor_principal_id.lower():
-        reasons.append("execution was not started by the verify executor")
+    if a.started_execution_name != execution.get("name"):
+        reasons.append("the execution read back is not the execution this run started")
+    reasons += evaluate_start_correlation(json.loads(a.activity_json), job_id=job.get("id") or "",
+                                          correlation_id=a.correlation_id, executor_principal_id=a.executor_principal_id)
     evidence = json.loads(a.evidence_json)
     if evidence.get("executionName") != execution.get("name"):
         reasons.append("evidence does not name this execution")
@@ -438,13 +505,16 @@ def build_parser() -> argparse.ArgumentParser:
     add("sweep-decision", cmd_sweep_decision, env, row, "--deploy-runs-json")
     add("baseline-allowed", cmd_baseline_allowed, env, row)
     add("compute-ttl-expiry", cmd_compute_ttl_expiry, ("--ttl-hours", {"type": int, "required": True}))
-    add("ownership", cmd_ownership, ("action", {"choices": ["acquire", "continue", "validate", "renew", "intent", "outcome", "unknown", "release", "reconcile", "status"]}),
+    add("ownership", cmd_ownership, ("action", {"choices": ["acquire", "continue", "validate", "renew", "intent", "detail", "outcome", "unknown", "release", "reconcile", "status"]}),
         ownrow, "--operation-id", "--fencing-token", "--kind", "--actor", "--run-id", "--run-attempt",
-        "--mutation-id", "--mutation-kind", "--target", "--evidence-json")
+        "--mutation-id", "--mutation-kind", "--target", "--expected", "--prior", "--execution", "--correlation",
+        "--evidence-json", "--takeover-evidence-json")
+    add("abandoned-action", cmd_abandoned_action, env, row, ownrow)
     add("verify-contract", cmd_verify_contract, ("--job-json", {"required": True}), ("--expected-contract-sha256", {"required": True}))
     add("verify-accept", cmd_verify_accept, ("--job-json", {"required": True}), ("--execution-json", {"required": True}),
-        ("--evidence-json", {"required": True}), ("--expected-contract-sha256", {"required": True}), "--start-caller",
-        ("--executor-principal-id", {"required": True}))
+        ("--evidence-json", {"required": True}), ("--expected-contract-sha256", {"required": True}),
+        ("--activity-json", {"required": True}), ("--correlation-id", {"required": True}),
+        ("--started-execution-name", {"required": True}), ("--executor-principal-id", {"required": True}))
     return p
 
 

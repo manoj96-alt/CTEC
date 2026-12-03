@@ -390,3 +390,35 @@ def classify_postgres(row: LifecycleRow, postgres_state: str | None, now: dateti
     if row.pg_monitor_state == MonitorVerdict.SUSPECTED.value:
         return MonitorVerdict.RESTOP
     return MonitorVerdict.SUSPECTED
+
+
+# ---- abandoned operations (A-04, F5) -----------------------------------------
+
+class AbandonedAction(str, Enum):
+    NONE = "NONE"
+    CONTAIN = "CONTAIN"
+    ALERT_UNRESOLVED_INTENT = "ALERT_UNRESOLVED_INTENT"
+    ALERT_STEADY_ENVIRONMENT = "ALERT_STEADY_ENVIRONMENT"
+    ALERT_STOP_RECOVERY = "ALERT_STOP_RECOVERY"
+
+
+STOP_FAMILY = frozenset({LifecycleState.DRAIN_REQUESTED, LifecycleState.STOPPING_APPLICATION,
+                         LifecycleState.STOPPING_VERIFYING_DATA, LifecycleState.STOPPING_DATABASE})
+
+
+def abandoned_operation_action(state: LifecycleState, *, deadline_passed: bool, intent_unresolved: bool) -> AbandonedAction:
+    """F5: an abandoned operation is contained ONLY when the environment is in
+    a non-steady Start/Baseline/failed state. A READY/IN_USE environment is
+    never stopped because a deployment (or any operation) was abandoned --
+    that only raises an alert for governed release. An abandoned Stop is
+    recovered by the Stop workflow's governed recovery path, not by
+    containment. An unresolved intent always needs reconciliation first."""
+    if not deadline_passed:
+        return AbandonedAction.NONE
+    if intent_unresolved:
+        return AbandonedAction.ALERT_UNRESOLVED_INTENT
+    if state in STEADY_STATES:
+        return AbandonedAction.ALERT_STEADY_ENVIRONMENT
+    if state in STOP_FAMILY:
+        return AbandonedAction.ALERT_STOP_RECOVERY
+    return AbandonedAction.CONTAIN

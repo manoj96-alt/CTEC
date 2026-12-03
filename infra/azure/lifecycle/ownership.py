@@ -7,22 +7,26 @@ with an ETag-conditional write (an empty or '*' ETag is refused there).
 
 Invariants enforced here:
 * Every Azure mutation is preceded by a durably written intent
-  (`pendingMutation`). Its outcome must be recorded before ownership can be
-  released.
+  (`pendingMutation`) carrying what it is expected to produce and what it
+  replaces. Only an observed terminal SUCCESS clears it directly; any failed
+  or interrupted mutation is OUTCOME_UNKNOWN (a CLI exit code, timeout,
+  polling or network failure is never evidence of non-mutation).
 * An unresolved intent, or condition OUTCOME_UNKNOWN, blocks every
   conflicting mutation by anyone -- including monitors and containment.
-* A cancelled run or an expired lease never transfers authority while an
-  intent is unresolved. Lease expiry alone only permits a RECONCILE_MUTATION
-  takeover, and even that requires the section 12.3 prerequisites.
+* Taking over a HELD ownership requires evidence that the previous owner's
+  run has COMPLETED and settled. Lease or deadline expiry alone never
+  transfers authority.
+* Reconciliation is kind-specific (APPLIED / NOT_APPLIED / AMBIGUOUS) and
+  never re-issues a possibly completed mutation.
 * Fencing tokens are monotonic and never reused.
 
-Azure itself does not fence PostgreSQL start/stop or Container Apps
+Azure itself does not fence PostgreSQL start/stop, Container Apps or job
 operations; this protocol cannot make it do so (section 12.5).
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import Enum
 
@@ -46,9 +50,8 @@ class Condition(str, Enum):
 
 SKEW = timedelta(seconds=120)
 LEASE = timedelta(minutes=15)
-# Engineering constants (CDD-095 fixes only the Resume/Hibernate 24 h
-# deadlines, which arrive with AZCO-I3). START includes the operator
-# authentication attestation wait (H-3).
+# Engineering constants (CDD-095 fixes only the I3 Resume/Hibernate 24 h
+# deadlines). START includes the operator authentication attestation wait.
 OPERATION_DEADLINE = {
     OwnerKind.START: timedelta(hours=4),
     OwnerKind.STOP: timedelta(hours=1),
@@ -60,12 +63,11 @@ OPERATION_DEADLINE = {
     OwnerKind.VERIFY: timedelta(minutes=30),
     OwnerKind.RECONCILE_MUTATION: timedelta(hours=1),
 }
-# Owners whose authority survives lease expiry until their operation deadline
-# (section 12.4): a stalled-but-alive actor gets its full deadline.
 DEADLINE_PROTECTED = frozenset({OwnerKind.START, OwnerKind.BASELINE, OwnerKind.DEPLOY})
 RECONCILE_SETTLE = timedelta(minutes=10)
 RECONCILE_STABLE_GAP = timedelta(minutes=5)
 UNKNOWN_ALERT_AFTER = timedelta(hours=2)
+EXECUTION_START_SKEW = timedelta(minutes=2)
 
 
 class OwnershipRefused(Exception):
@@ -78,6 +80,10 @@ class PendingMutation:
     kind: str
     target: str
     issued_at: datetime
+    expected: str | None = None  # e.g. the image digest an update applies
+    prior: str | None = None  # e.g. the image digest it replaces
+    execution: str | None = None  # job execution name, once known
+    correlation: str | None = None  # client-supplied ARM correlation ID
 
 
 @dataclass(frozen=True)
@@ -102,6 +108,14 @@ class Ownership:
         return self.owner_operation_id is not None and self.released_at is None
 
 
+@dataclass(frozen=True)
+class TakeoverEvidence:
+    """Proof that the previous owner can no longer mutate: its GitHub run is
+    completed (runner gone, CLI processes dead) and has settled."""
+    prior_run_completed: bool | None
+    prior_run_completed_at: datetime | None
+
+
 def _blocked_by_uncertainty(row: Ownership) -> str | None:
     if row.condition is Condition.OUTCOME_UNKNOWN:
         return "ownership condition is OUTCOME_UNKNOWN: run RECONCILE_MUTATION first"
@@ -110,8 +124,18 @@ def _blocked_by_uncertainty(row: Ownership) -> str | None:
     return None
 
 
-def can_takeover(row: Ownership, requested: OwnerKind, now: datetime) -> tuple[bool, str]:
-    """Section 12.4. Never true while an intent is unresolved."""
+def _takeover_evidence_reasons(evidence: TakeoverEvidence | None, now: datetime) -> list[str]:
+    if evidence is None or evidence.prior_run_completed is not True:
+        return ["the previous owner's run is not proven completed"]
+    if evidence.prior_run_completed_at is None or now < evidence.prior_run_completed_at + RECONCILE_SETTLE:
+        return ["the previous owner's run completed less than 10 minutes ago"]
+    return []
+
+
+def can_takeover(row: Ownership, requested: OwnerKind, now: datetime, evidence: TakeoverEvidence | None = None) -> tuple[bool, str]:
+    """Section 12.4, strengthened by F4/F5: a held ownership is taken over only
+    after its lease (and, for protected kinds, its deadline) has passed AND the
+    previous owner's run is proven completed and settled."""
     blocked = _blocked_by_uncertainty(row)
     if blocked:
         return False, blocked
@@ -125,16 +149,17 @@ def can_takeover(row: Ownership, requested: OwnerKind, now: datetime) -> tuple[b
             return False, f"{row.owner_kind.value} operation is protected until its deadline {row.operation_deadline_at}"
         if requested not in (OwnerKind.CONTAINMENT, OwnerKind.STOP, OwnerKind.RECONCILE_MUTATION):
             return False, "only CONTAINMENT, manual STOP or reconciliation may take over after the deadline"
-        return True, "deadline passed"
-    if row.owner_kind is OwnerKind.STOP and requested not in (OwnerKind.STOP, OwnerKind.RECONCILE_MUTATION):
-        return False, "an expired STOP may only be retried by STOP or reconciled"
-    return True, "lease expired"
+    elif row.owner_kind is OwnerKind.STOP and requested not in (OwnerKind.STOP, OwnerKind.RECONCILE_MUTATION):
+        return False, "an expired STOP may only be recovered by STOP or reconciled"
+    reasons = _takeover_evidence_reasons(evidence, now)
+    if reasons:
+        return False, "takeover refused: " + "; ".join(reasons)
+    return True, "previous owner expired and its run is proven completed"
 
 
-def acquire(row: Ownership, *, operation_id: str, kind: OwnerKind, actor: str, run_id: str, run_attempt: str, now: datetime) -> Ownership:
-    """Section 12.2 step 1. The caller persists the result ETag-conditionally;
-    a 412/409 on that write is an abort, never a retry."""
-    allowed, reason = can_takeover(row, kind, now)
+def acquire(row: Ownership, *, operation_id: str, kind: OwnerKind, actor: str, run_id: str, run_attempt: str, now: datetime,
+            takeover_evidence: TakeoverEvidence | None = None) -> Ownership:
+    allowed, reason = can_takeover(row, kind, now, takeover_evidence)
     if not allowed:
         raise OwnershipRefused(reason)
     return Ownership(
@@ -187,16 +212,32 @@ def renew(row: Ownership, *, operation_id: str, fencing_token: int, now: datetim
     return replace(row, lease_expires_at=min(now + LEASE, row.operation_deadline_at))
 
 
-def record_intent(row: Ownership, *, operation_id: str, fencing_token: int, mutation_id: str, kind: str, target: str, now: datetime) -> Ownership:
+def record_intent(row: Ownership, *, operation_id: str, fencing_token: int, mutation_id: str, kind: str, target: str, now: datetime,
+                  expected: str | None = None, prior: str | None = None) -> Ownership:
     """Section 12.2 step 2 (write-ahead). If persisting this fails, the
     mutation MUST NOT be issued."""
     validate(row, operation_id=operation_id, fencing_token=fencing_token, now=now)
     if row.pending is not None:
         raise OwnershipRefused("an intent is already pending")
-    return replace(row, pending=PendingMutation(mutation_id, kind, target, now))
+    if kind in UPDATE_KINDS and not (expected and prior):
+        raise OwnershipRefused(f"{kind} intent must record the expected and prior configuration")
+    return replace(row, pending=PendingMutation(mutation_id, kind, target, now, expected or None, prior or None))
+
+
+def record_detail(row: Ownership, *, operation_id: str, fencing_token: int, mutation_id: str,
+                  execution: str | None = None, correlation: str | None = None) -> Ownership:
+    """Attach the execution name / correlation ID learned after issuing a
+    job start, so reconciliation can establish an execution-specific outcome."""
+    if row.owner_operation_id != operation_id or row.fencing_token != fencing_token:
+        raise OwnershipRefused("detail refused: fenced out")
+    if row.pending is None or row.pending.mutation_id != mutation_id:
+        raise OwnershipRefused("detail refused: no matching pending intent")
+    return replace(row, pending=replace(row.pending, execution=execution or row.pending.execution,
+                                        correlation=correlation or row.pending.correlation))
 
 
 def record_outcome(row: Ownership, *, operation_id: str, fencing_token: int, mutation_id: str) -> Ownership:
+    """Only for an OBSERVED terminal success. Failures are never recorded here."""
     if row.owner_operation_id != operation_id or row.fencing_token != fencing_token:
         raise OwnershipRefused("outcome refused: fenced out (leave the intent for reconciliation)")
     if row.pending is None or row.pending.mutation_id != mutation_id:
@@ -205,14 +246,12 @@ def record_outcome(row: Ownership, *, operation_id: str, fencing_token: int, mut
 
 
 def mark_unknown(row: Ownership, *, now: datetime) -> Ownership:
-    """Section 12.2 step 3: any step after the intent write whose outcome
-    cannot be established. Never clears the intent."""
+    """Any mutation that did not reach its observed terminal success. Never
+    clears the intent."""
     return replace(row, condition=Condition.OUTCOME_UNKNOWN, unknown_since=row.unknown_since or now)
 
 
 def release(row: Ownership, *, operation_id: str, fencing_token: int, now: datetime) -> Ownership:
-    """Section 12.2 step 4: only with no unresolved intent. A cancelled run
-    with a pending intent does NOT release."""
     blocked = _blocked_by_uncertainty(row)
     if blocked:
         raise OwnershipRefused(f"release refused: {blocked}")
@@ -221,54 +260,122 @@ def release(row: Ownership, *, operation_id: str, fencing_token: int, now: datet
     return replace(row, released_at=now)
 
 
+# ---- reconciliation (F2/F3) --------------------------------------------------
+
+class Verdict(str, Enum):
+    APPLIED = "APPLIED"
+    NOT_APPLIED = "NOT_APPLIED"
+    AMBIGUOUS = "AMBIGUOUS"
+
+
+# Kind -> (field observed, value meaning APPLIED, value meaning NOT_APPLIED).
+STATE_KINDS = {
+    "pg_start": ("state", {"Ready"}, {"Stopped"}),
+    "pg_stop": ("state", {"Stopped"}, {"Ready"}),
+    "app_start": ("runningStatus", {"Running"}, {"Stopped"}),
+    "app_stop": ("runningStatus", {"Stopped"}, {"Running"}),
+}
+UPDATE_KINDS = frozenset({"app_update", "job_update"})
+JOB_START_KINDS = frozenset({"verify_job_start", "migration_job_start", "golden_restore_start"})
+TERMINAL_EXECUTION = frozenset({"Succeeded", "Failed", "Stopped", "Degraded"})
+TERMINAL_PROVISIONING = frozenset({"Succeeded", "Failed", "Canceled"})
+
+
 @dataclass(frozen=True)
 class ReconcileEvidence:
     prior_run_completed: bool | None  # None = GitHub API error -> refuse
     prior_run_completed_at: datetime | None
-    target_state_first: str | None
-    target_state_first_at: datetime | None
-    target_state_second: str | None
-    target_state_second_at: datetime | None
-    activity_log_nonterminal_ops: int | None  # None = query error -> refuse
+    first_at: datetime | None
+    first: dict | None  # kind-specific observation; None = query error
+    second_at: datetime | None
+    second: dict | None
+    activity_nonterminal_ops: int | None  # None = query error -> refuse
+    activity_start_events: int | None = None  # job starts accepted since the intent; None = unknown
 
 
-TRANSITIONAL_STATES = frozenset({
-    "Starting", "Stopping", "Updating", "Restarting", "InProgress", "Deleting", "Creating",
-    "Accepted", "Provisioning", "Running"})  # "Running" here is a job-execution/ARM op status
-
-
-def evaluate_reconcile(evidence: ReconcileEvidence, now: datetime) -> list[str]:
-    """Section 12.3 prerequisites (a)-(d). Empty list = outcome may be
-    recorded. Every unknown input is a refusal."""
-    reasons: list[str] = []
-    if evidence.prior_run_completed is not True:
+def _common_reasons(e: ReconcileEvidence, now: datetime) -> list[str]:
+    reasons = []
+    if e.prior_run_completed is not True:
         reasons.append("(a) prior owner's GitHub run not proven completed")
-    elif evidence.prior_run_completed_at is None or now < evidence.prior_run_completed_at + RECONCILE_SETTLE:
+    elif e.prior_run_completed_at is None or now < e.prior_run_completed_at + RECONCILE_SETTLE:
         reasons.append("(b) 10-minute settle period after run completion not elapsed")
-    s1, s2 = evidence.target_state_first, evidence.target_state_second
-    if not s1 or not s2 or s1 != s2 or s1 in TRANSITIONAL_STATES:
-        reasons.append("(c) target not in the same terminal state on two reads")
-    elif (evidence.target_state_first_at is None or evidence.target_state_second_at is None
-          or evidence.target_state_second_at - evidence.target_state_first_at < RECONCILE_STABLE_GAP):
-        reasons.append("(c) the two terminal-state reads are less than 5 minutes apart")
-    if evidence.activity_log_nonterminal_ops is None or evidence.activity_log_nonterminal_ops != 0:
+    if e.first is None or e.second is None or e.first_at is None or e.second_at is None:
+        reasons.append("(c) the target could not be observed twice")
+    elif e.second_at - e.first_at < RECONCILE_STABLE_GAP:
+        reasons.append("(c) the two observations are less than 5 minutes apart")
+    elif e.first != e.second:
+        reasons.append("(c) the target changed between the two observations (not stable)")
+    if e.activity_nonterminal_ops != 0:
         reasons.append("(d) activity log not proven free of non-terminal operations on the target")
     return reasons
 
 
-def resolve_unknown(row: Ownership, *, evidence: ReconcileEvidence, observed_outcome: str, now: datetime) -> Ownership:
-    reasons = evaluate_reconcile(evidence, now)
+def reconcile_outcome(pending: PendingMutation, e: ReconcileEvidence, now: datetime) -> tuple[Verdict, str]:
+    """Kind-specific outcome of an unresolved intent. Any reason in the
+    returned AMBIGUOUS detail means the unknown state must be retained."""
+    reasons = _common_reasons(e, now)
     if reasons:
-        raise OwnershipRefused("; ".join(reasons))
-    return replace(row, pending=None, condition=Condition.CLEAR, unknown_since=None, released_at=now,
-                   takeover_from=f"RECONCILED:{observed_outcome}")
+        return Verdict.AMBIGUOUS, "; ".join(reasons)
+    obs = e.second or {}
+    kind = pending.kind
+    if kind in STATE_KINDS:
+        field, applied, not_applied = STATE_KINDS[kind]
+        value = obs.get(field)
+        if value in applied:
+            return Verdict.APPLIED, f"{field}={value}"
+        if value in not_applied:
+            return Verdict.NOT_APPLIED, f"{field}={value}"
+        return Verdict.AMBIGUOUS, f"{field}={value!r} is neither the applied nor the prior terminal state"
+    if kind in UPDATE_KINDS:
+        state, image = obs.get("provisioningState"), obs.get("image")
+        if state not in TERMINAL_PROVISIONING:
+            return Verdict.AMBIGUOUS, f"provisioningState={state!r} is not terminal"
+        if not pending.expected or not pending.prior:
+            return Verdict.AMBIGUOUS, "intent lacks the expected/prior configuration"
+        if image == pending.expected and state == "Succeeded":
+            return Verdict.APPLIED, f"image matches the intended configuration ({state})"
+        if image == pending.prior:
+            return Verdict.NOT_APPLIED, f"image still matches the prior configuration ({state})"
+        return Verdict.AMBIGUOUS, "configuration matches neither the intended nor the prior state"
+    if kind in JOB_START_KINDS:
+        executions = obs.get("executions")
+        if not isinstance(executions, list):
+            return Verdict.AMBIGUOUS, "executions could not be listed"
+        cutoff = pending.issued_at - EXECUTION_START_SKEW
+        relevant = [x for x in executions if x.get("startTime") and datetime.fromisoformat(str(x["startTime"]).replace("Z", "+00:00")) >= cutoff]
+        if any(x.get("status") not in TERMINAL_EXECUTION for x in relevant):
+            return Verdict.AMBIGUOUS, "an execution started since the intent is still active or unknown"
+        if pending.execution:
+            match = [x for x in relevant if x.get("name") == pending.execution]
+            if len(match) != 1:
+                return Verdict.AMBIGUOUS, f"recorded execution {pending.execution} not found exactly once"
+            return Verdict.APPLIED, f"execution {pending.execution} ended {match[0].get('status')}"
+        if len(relevant) == 1:
+            return Verdict.APPLIED, f"single execution {relevant[0].get('name')} ended {relevant[0].get('status')}"
+        if not relevant and e.activity_start_events == 0:
+            return Verdict.NOT_APPLIED, "no execution and no accepted start since the intent"
+        return Verdict.AMBIGUOUS, f"{len(relevant)} executions since the intent and the start cannot be attributed"
+    return Verdict.AMBIGUOUS, f"no reconciliation rule for {kind}"
+
+
+def resolve_unknown(row: Ownership, *, evidence: ReconcileEvidence, now: datetime) -> tuple[Ownership, Verdict, str]:
+    """Clears the intent and releases ONLY on an APPLIED/NOT_APPLIED verdict.
+    The mutation is never re-issued here."""
+    if row.pending is None:
+        raise OwnershipRefused("no pending mutation to reconcile")
+    verdict, detail = reconcile_outcome(row.pending, evidence, now)
+    if verdict is Verdict.AMBIGUOUS:
+        raise OwnershipRefused(f"outcome still ambiguous: {detail}")
+    resolved = replace(row, pending=None, condition=Condition.CLEAR, unknown_since=None, released_at=now,
+                       takeover_from=f"RECONCILED:{row.pending.kind}:{verdict.value}")
+    return resolved, verdict, detail
 
 
 def unknown_alert_due(row: Ownership, now: datetime) -> bool:
     return row.condition is Condition.OUTCOME_UNKNOWN and row.unknown_since is not None and now - row.unknown_since > UNKNOWN_ALERT_AFTER
 
 
-# ---- entity <-> row (Azure Table property names; all PUBLIC-SAFE) ---------
+# ---- entity <-> row (Azure Table property names) -------------------------
 
 def _iso(v: datetime | None) -> str | None:
     return v.isoformat() if v else None
@@ -301,6 +408,10 @@ def to_entity(row: Ownership) -> dict:
         "pendingMutationKind": p.kind if p else None,
         "pendingMutationTarget": p.target if p else None,
         "pendingMutationIssuedAt": _iso(p.issued_at) if p else None,
+        "pendingMutationExpected": p.expected if p else None,
+        "pendingMutationPrior": p.prior if p else None,
+        "pendingMutationExecution": p.execution if p else None,
+        "pendingMutationCorrelation": p.correlation if p else None,
         "unknownSince": _iso(row.unknown_since),
         "takeoverFrom": row.takeover_from,
     }
@@ -314,7 +425,9 @@ def from_entity(data: dict) -> Ownership:
     pending = None
     if data.get("pendingMutationId"):
         pending = PendingMutation(data["pendingMutationId"], data["pendingMutationKind"], data["pendingMutationTarget"],
-                                  _dt(data["pendingMutationIssuedAt"]))  # type: ignore[arg-type]
+                                  _dt(data["pendingMutationIssuedAt"]),  # type: ignore[arg-type]
+                                  data.get("pendingMutationExpected") or None, data.get("pendingMutationPrior") or None,
+                                  data.get("pendingMutationExecution") or None, data.get("pendingMutationCorrelation") or None)
     return Ownership(
         owner_operation_id=data.get("ownerOperationId") or None,
         owner_kind=OwnerKind(data["ownerKind"]) if data.get("ownerKind") else None,
@@ -331,6 +444,3 @@ def from_entity(data: dict) -> Ownership:
         unknown_since=_dt(data.get("unknownSince")),
         takeover_from=data.get("takeoverFrom"),
     )
-
-
-__all__ = [name for name in dir() if not name.startswith("_")] + ["asdict"]
