@@ -1,105 +1,136 @@
-// Separate, least-privilege identity for lifecycle automation (Noetva G-R2
-// Section AV / I-R2 Section 11) -- distinct from R1's `id-cicd` deployment
-// identity, which needs broad per-environment Contributor to run `az
-// deployment` at all. This identity gets a narrow CUSTOM role: only the
-// specific actions the start/stop/sweep/monitor workflows actually need,
-// scoped to the non-production resource groups only. No Owner. No
-// subscription-wide Contributor.
-metadata description = 'Least-privilege lifecycle automation identity and custom role for Noetva'
+// Per-environment, non-destructive lifecycle identities and the AZCO custom
+// roles (CDD-095 sections 10.2-10.3; H-17, A-02/A-03). Deployed into
+// rg-noetva-lifecycle. For EACH environment in `environments` (dev, demo):
+//   id-lifecycle-<env>    start/stop/read + its own table (via storage module)
+// federated ONLY to `repo:<repo>:environment:<env>`. The verification
+// executor identities live in verify-exec-identity.bicep. No wildcard,
+// no prod, no staging. No custom role here contains any delete, any
+// Microsoft.Authorization action, listkeys, listSecrets or jobs/write.
+metadata description = 'AZCO per-environment lifecycle identities and least-privilege custom roles'
 
-@description('Naming prefix, e.g. noetva-lifecycle-eus2')
 param namePrefix string
-
-@description('Azure region')
 param location string
-
-@description('Resource tags')
 param tags object
-
-@description('GitHub repository in owner/repo form, used only for the federated credential subject')
 param githubRepository string
 
-@description('GitHub Actions environment names this SHARED identity is federated to -- one credential per name, all under the same id-lifecycle identity. Noetva R4-DRG D2: every lifecycle workflow (start, stop, extend, hold, status, nightly-sweep, restart-monitor) authenticates under the GitHub Environment matching its own target Azure environment, never a single shared lifecycle environment -- so this identity needs one federated credential per lifecycle-managed environment, not one credential total. Preserves the single-identity, single-custom-role, cross-RG-role-assignment design (Noetva I-R2 Section 11); only the trust-binding count changes.')
-param githubEnvironmentNames array = [
-  'dev'
-  'staging'
-  'demo'
-]
+@description('Lifecycle-managed environments to provision (subset of dev, demo).')
+param environments array
 
-@description('Subscription ID, used only to scope the custom role definition')
-param subscriptionId string = subscription().subscriptionId
+var invalid = filter(environments, e => !contains(['dev', 'demo'], e))
+var assertOnlyDevDemo = empty(invalid) ? true : fail('only dev and demo are within AZCO authority')
 
-resource idLifecycle 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
-  name: '${namePrefix}-id-lifecycle'
+resource idLifecycle 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = [for env in environments: {
+  name: '${namePrefix}-id-lifecycle-${env}'
   location: location
   tags: tags
-}
+}]
 
-// Noetva R4-DRG D2 / R4-I Section 28-29: one federated credential per
-// GitHub Environment this identity is actually invoked under -- each
-// subject is `repo:<githubRepository>:environment:<name>`, exactly what
-// GitHub's own OIDC token carries for a job declaring `environment:
-// <name>` (confirmed directly against every lifecycle workflow's job
-// definition, R4-DRG Section AC-AE). No wildcard subject, no ref-based
-// fallback credential, no `prod` entry -- `githubEnvironmentNames`'
-// frozen default is exactly Noetva's three lifecycle-managed
-// environments (LIFECYCLE_MANAGED_ENVIRONMENTS in
-// lifecycle_controller.py), nothing broader.
-resource lifecycleFederatedCredentials 'Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials@2023-01-31' = [for envName in githubEnvironmentNames: {
-  parent: idLifecycle
-  name: 'github-${envName}'
+resource lifecycleFederation 'Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials@2023-01-31' = [for (env, i) in environments: {
+  parent: idLifecycle[i]
+  name: 'github-${env}'
   properties: {
     issuer: 'https://token.actions.githubusercontent.com'
-    subject: 'repo:${githubRepository}:environment:${envName}'
-    audiences: [
-      'api://AzureADTokenExchange'
-    ]
+    subject: 'repo:${githubRepository}:environment:${env}'
+    audiences: ['api://AzureADTokenExchange']
   }
 }]
 
-// Custom role: exactly the actions Section 11 (I-R2) authorizes, nothing
-// broader. Deliberately does NOT include any `Microsoft.Authorization/*`
-// action (cannot grant itself more privilege), any `*/write` on the
-// resource definitions themselves (cannot create/delete resources, only
-// operate lifecycle actions on ones that already exist), and no ACR/Key
-// Vault data-plane action (lifecycle automation never touches secrets or
-// images).
-resource lifecycleRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
-  name: guid(subscriptionId, 'noetva-lifecycle-operator-role')
+// ---- custom roles (assignable within this subscription only) --------------
+
+resource lifecycleOperatorRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
+  name: guid(subscription().id, 'noetva-azco-lifecycle-operator')
   properties: {
-    roleName: 'Noetva Lifecycle Operator'
-    description: 'Least-privilege role for Noetva environment start/stop/sweep automation -- Container Apps revision activate/deactivate, PostgreSQL start/stop/read, lifecycle Storage Table access, and read-only status inspection only.'
+    roleName: 'Noetva AZCO Lifecycle Operator'
+    description: 'Non-destructive lifecycle control of one environment: app start/stop, PostgreSQL start/stop, read-only inspection. No delete, no write, no secrets.'
     type: 'CustomRole'
-    assignableScopes: [
-      subscription().id
-    ]
+    assignableScopes: [subscription().id]
     permissions: [
       {
         actions: [
           'Microsoft.App/containerApps/read'
+          'Microsoft.App/containerApps/start/action'
+          'Microsoft.App/containerApps/stop/action'
           'Microsoft.App/containerApps/revisions/read'
-          'Microsoft.App/containerApps/revisions/activate/action'
-          'Microsoft.App/containerApps/revisions/deactivate/action'
           'Microsoft.App/jobs/read'
           'Microsoft.App/jobs/executions/read'
+          'Microsoft.App/managedEnvironments/read'
           'Microsoft.DBforPostgreSQL/flexibleServers/read'
           'Microsoft.DBforPostgreSQL/flexibleServers/start/action'
           'Microsoft.DBforPostgreSQL/flexibleServers/stop/action'
-          'Microsoft.Storage/storageAccounts/tableServices/tables/read'
-          'Microsoft.Storage/storageAccounts/listkeys/action'
+          'Microsoft.Insights/eventtypes/values/read'
           'Microsoft.Resources/subscriptions/resourceGroups/read'
-          // Noetva G-R3 Section 15: exactly the two actions needed to
-          // read and toggle the lifecycle-alert-suppression rule's
-          // `enabled` flag -- never Monitoring Contributor, never a
-          // broader Microsoft.AlertsManagement/* wildcard.
-          'Microsoft.AlertsManagement/actionRules/read'
-          'Microsoft.AlertsManagement/actionRules/write'
         ]
+        notActions: []
+        dataActions: []
+        notDataActions: []
+      }
+    ]
+  }
+}
+
+resource verifyExecutorReaderRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
+  name: guid(subscription().id, 'noetva-azco-verify-executor-reader')
+  properties: {
+    roleName: 'Noetva AZCO Verify Executor Reader'
+    description: 'Read-only facts the verification executor needs (job definition/executions, activity log for the start caller).'
+    type: 'CustomRole'
+    assignableScopes: [subscription().id]
+    permissions: [
+      {
+        actions: [
+          'Microsoft.App/containerApps/read'
+          'Microsoft.App/jobs/read'
+          'Microsoft.App/jobs/executions/read'
+          'Microsoft.DBforPostgreSQL/flexibleServers/read'
+          'Microsoft.Insights/eventtypes/values/read'
+          'Microsoft.Resources/subscriptions/resourceGroups/read'
+        ]
+        notActions: []
+        dataActions: []
+        notDataActions: []
+      }
+    ]
+  }
+}
+
+resource verifyExecutorRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
+  name: guid(subscription().id, 'noetva-azco-verify-executor')
+  properties: {
+    roleName: 'Noetva AZCO Verify Executor'
+    description: 'Start the read-only db-verify job. Assigned ONLY at that job\'s resource scope.'
+    type: 'CustomRole'
+    assignableScopes: [subscription().id]
+    permissions: [
+      {
+        actions: [
+          'Microsoft.App/jobs/read'
+          'Microsoft.App/jobs/start/action'
+          'Microsoft.App/jobs/executions/read'
+        ]
+        notActions: []
+        dataActions: []
+        notDataActions: []
+      }
+    ]
+  }
+}
+
+resource tableWriterRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
+  name: guid(subscription().id, 'noetva-azco-lifecycle-table-writer')
+  properties: {
+    roleName: 'Noetva AZCO Lifecycle Table Writer'
+    description: 'Read/insert/replace lifecycle rows in ONE table. No delete.'
+    type: 'CustomRole'
+    assignableScopes: [subscription().id]
+    permissions: [
+      {
+        actions: []
         notActions: []
         dataActions: [
           'Microsoft.Storage/storageAccounts/tableServices/tables/entities/read'
           'Microsoft.Storage/storageAccounts/tableServices/tables/entities/write'
-          'Microsoft.Storage/storageAccounts/tableServices/tables/entities/delete'
+          'Microsoft.Storage/storageAccounts/tableServices/tables/entities/add/action'
+          'Microsoft.Storage/storageAccounts/tableServices/tables/entities/update/action'
         ]
         notDataActions: []
       }
@@ -107,7 +138,51 @@ resource lifecycleRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
   }
 }
 
-output lifecycleIdentityId string = idLifecycle.id
-output lifecycleIdentityPrincipalId string = idLifecycle.properties.principalId
-output lifecycleIdentityClientId string = idLifecycle.properties.clientId
-output lifecycleRoleId string = lifecycleRole.id
+resource evidenceReaderRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
+  name: guid(subscription().id, 'noetva-azco-evidence-reader')
+  properties: {
+    roleName: 'Noetva AZCO Evidence Reader'
+    description: 'Read blobs in ONE evidence container.'
+    type: 'CustomRole'
+    assignableScopes: [subscription().id]
+    permissions: [
+      {
+        actions: []
+        notActions: []
+        dataActions: ['Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read']
+        notDataActions: []
+      }
+    ]
+  }
+}
+
+resource evidenceCreatorRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
+  name: guid(subscription().id, 'noetva-azco-evidence-creator')
+  properties: {
+    roleName: 'Noetva AZCO Evidence Creator'
+    description: 'Create blobs in ONE evidence container. No read of other data, no delete.'
+    type: 'CustomRole'
+    assignableScopes: [subscription().id]
+    permissions: [
+      {
+        actions: []
+        notActions: []
+        dataActions: [
+          'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write'
+          'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action'
+        ]
+        notDataActions: []
+      }
+    ]
+  }
+}
+
+output environmentsValidated bool = assertOnlyDevDemo
+output lifecyclePrincipalIds array = [for (env, i) in environments: idLifecycle[i].properties.principalId]
+output lifecycleClientIds array = [for (env, i) in environments: idLifecycle[i].properties.clientId]
+output lifecycleOperatorRoleId string = lifecycleOperatorRole.id
+output verifyExecutorReaderRoleId string = verifyExecutorReaderRole.id
+output verifyExecutorRoleId string = verifyExecutorRole.id
+output tableWriterRoleId string = tableWriterRole.id
+output evidenceReaderRoleId string = evidenceReaderRole.id
+output evidenceCreatorRoleId string = evidenceCreatorRole.id

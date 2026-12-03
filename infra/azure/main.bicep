@@ -28,6 +28,10 @@ param backendImageReference string
 param frontendImageReference string
 
 param frontendHostname string = ''
+
+@description('CDD-077 R12 / CDD-095 D-06: name of the Azure-managed certificate already provisioned on this environment\'s Container Apps Environment for frontendHostname. Forwarded unchanged to resources.bicep; empty keeps frontendHostname informational only.')
+param customDomainCertificateName string = ''
+
 param backendHostname string = ''
 
 @description('OIDC issuer the backend trusts')
@@ -119,6 +123,7 @@ module resources 'resources.bicep' = {
     backendImageReference: backendImageReference
     frontendImageReference: frontendImageReference
     frontendHostname: frontendHostname
+    customDomainCertificateName: customDomainCertificateName
     backendHostname: backendHostname
     oidcIssuer: oidcIssuer
     oidcAudience: oidcAudience
