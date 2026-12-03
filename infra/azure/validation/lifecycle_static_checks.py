@@ -1,656 +1,524 @@
-"""Fail-closed static validation for the Noetva cost-lifecycle
-implementation (Noetva I-R2 Section 38). Companion to
-static_architecture_checks.py (R1) -- that script is untouched; this one
-covers the 30 lifecycle-specific checks. Every check reads the actual
-committed files.
+"""Fail-closed static (V1) and shim-integration (V2) validation for the AZCO
+lifecycle foundation (CDD-095 section 21). Every check reads the committed
+files or executes the real committed shell/Python code against a fake `az`.
+
+Labels: [STATIC] reads source; [SHIM] runs real code against a local fake
+Azure CLI that is ETag-faithful to az CLI 2.84 (an empty or '*' If-Match is
+an UNCONDITIONAL overwrite there; a missing row and a missing table are both
+exit code 3). Nothing here is Azure-runtime evidence (V4).
+
+Writes nothing inside the repository: Bicep builds go to a temp directory.
 """
 
 from __future__ import annotations
 
+import ast
 import json
+import os
 import re
+import stat
 import subprocess
+import tempfile
 from pathlib import Path
 
 INFRA = Path(__file__).resolve().parents[1]
-WORKFLOWS = INFRA.parent.parent / ".github" / "workflows"
+REPO = INFRA.parent.parent
+WORKFLOWS = REPO / ".github" / "workflows"
 MODULES = INFRA / "modules"
 LIFECYCLE = INFRA / "lifecycle"
 ENVIRONMENTS = INFRA / "environments"
+DBVERIFY = INFRA / "db-verify"
 
 results: list[tuple[str, bool, str]] = []
 
 
 def check(name: str, condition: bool, detail: str) -> None:
-    results.append((name, condition, detail))
+    results.append((name, bool(condition), detail))
 
 
 def read(path: Path) -> str:
     return path.read_text()
 
 
-GENERIC_LIFECYCLE_WORKFLOWS = [
-    "azure-lifecycle-start.yml",
-    "azure-lifecycle-stop.yml",
-    "azure-lifecycle-extend.yml",
-    "azure-lifecycle-hold.yml",
-]
+AZURE_WORKFLOWS = sorted(WORKFLOWS.glob("azure-*.yml"))
+LIFECYCLE_WORKFLOWS = sorted(WORKFLOWS.glob("azure-lifecycle-*.yml"))
+AZCO_BICEP = [INFRA / "lifecycle-main.bicep", INFRA / "db-verify-deploy.bicep"] + [
+    MODULES / n for n in ("lifecycle-identity.bicep", "verify-exec-identity.bicep", "dbverify-identity.bicep",
+                          "lifecycle-state-storage.bicep", "lifecycle-heartbeat.bicep", "verify-job-policy.bicep",
+                          "container-apps-job-db-verify.bicep", "lifecycle-role-assignment.bicep")]
+OPS = LIFECYCLE / "az_lifecycle_ops.sh"
 
+
+def _yaml(path: Path) -> dict:
+    import yaml
+    return yaml.safe_load(read(path))
+
+
+def _run_blocks(path: Path) -> list[str]:
+    doc = _yaml(path)
+    blocks = []
+    for job in (doc.get("jobs") or {}).values():
+        for step in job.get("steps") or []:
+            if "run" in step:
+                blocks.append(step["run"])
+    return blocks
+
+
+def _non_comment(src: str) -> str:
+    return "\n".join(line for line in src.splitlines() if not line.strip().startswith(("#", "//", "--")))
+
+
+# ---- build (outside the repository) ---------------------------------------
 
 def check_bicep_compiles():
-    outdir = INFRA / ".build_lifecycle"
-    outdir.mkdir(exist_ok=True)
-    ok = True
-    details = []
-    for entry in ("main.bicep", "lifecycle-main.bicep", "modules/budget.bicep"):
-        proc = subprocess.run(
-            ["az", "bicep", "build", "--file", str(INFRA / entry), "--outfile", str(outdir / (entry.replace("/", "_") + ".json"))],
-            capture_output=True, text=True,
-        )
-        if proc.returncode != 0:
-            ok = False
-            details.append(f"{entry}: {proc.stderr.strip()[-300:]}")
-    check("lifecycle-bicep-compiles", ok, "; ".join(details) or "main.bicep, lifecycle-main.bicep, modules/budget.bicep all compile")
+    ok, details = True, []
+    with tempfile.TemporaryDirectory() as out:
+        for entry in ("main.bicep", "lifecycle-main.bicep", "db-verify-deploy.bicep", "modules/verify-job-policy.bicep", "modules/budget.bicep"):
+            proc = subprocess.run(["az", "bicep", "build", "--file", str(INFRA / entry), "--outfile", str(Path(out) / (entry.replace("/", "_") + ".json"))],
+                                  capture_output=True, text=True)
+            if proc.returncode != 0:
+                ok = False
+                details.append(f"{entry}: {proc.stderr.strip()[-300:]}")
+    check("[STATIC] bicep-compiles-outside-repo", ok, "; ".join(details) or "main, lifecycle-main, db-verify-deploy, verify-job-policy, budget compile (temp dir)")
+    leftovers = [p.name for p in INFRA.glob(".build*")]
+    check("[STATIC] no-build-artifacts-in-repo", not leftovers, f"leftovers: {leftovers}" if leftovers else "no .build* directory under infra/azure")
 
 
-def check_no_production_in_generic_workflows():
-    problems = []
-    for wf in GENERIC_LIFECYCLE_WORKFLOWS:
-        src = read(WORKFLOWS / wf)
-        m = re.search(r"options:\s*\[([^\]]+)\]", src)
-        if not m:
-            problems.append(f"{wf}: no options: [...] found")
-            continue
-        options = [o.strip() for o in m.group(1).split(",")]
-        if "prod" in options or "production" in options:
-            problems.append(f"{wf}: prod/production present in options {options}")
-    check("no-production-in-generic-lifecycle-workflows", not problems, "; ".join(problems) or "prod absent from start/stop/extend/hold choice lists")
+def _compiled(entry: str) -> dict:
+    proc = subprocess.run(["az", "bicep", "build", "--file", str(INFRA / entry), "--stdout"], capture_output=True, text=True)
+    return json.loads(proc.stdout)
 
 
-def check_no_client_secrets_in_workflows():
-    # Look for actual USAGE (a secrets./env reference or an assignment),
-    # not prose disclosing its absence (e.g. "no AZURE_CLIENT_SECRET
-    # anywhere" inside a comment must not itself trip this check).
-    usage_pattern = re.compile(r"secrets\.AZURE_CLIENT_SECRET|AZURE_CLIENT_SECRET\s*[:=]|client[_-]?secret\s*[:=]\s*\S", re.IGNORECASE)
-    problems = []
-    for wf in WORKFLOWS.glob("*.yml"):
-        for lineno, line in enumerate(read(wf).splitlines(), 1):
-            stripped = line.strip()
-            if stripped.startswith("#"):
-                continue
-            if usage_pattern.search(line):
-                problems.append(f"{wf.name}:{lineno}")
-    check("no-azure-client-secret-in-workflows", not problems, "; ".join(problems) or "no workflow actually uses a stored Azure client secret (comments disclosing its absence are not flagged)")
+# ---- legacy invariants that still hold -------------------------------------
 
-
-def check_lifecycle_identity_not_owner_or_broad_contributor():
-    src = read(MODULES / "lifecycle-identity.bicep")
-    owner_role_id = "8e3af657-a8ff-443c-a75c-2fe8c4bcb635"
-    contributor_role_id = "b24988ac-6180-42a0-ab88-20f7382dd24c"
-    has_owner = owner_role_id in src
-    has_contributor = contributor_role_id in src
-    check("lifecycle-identity-not-owner", not has_owner, "Owner role ID absent" if not has_owner else "OWNER ROLE FOUND")
-    check("lifecycle-identity-not-broad-contributor", not has_contributor, "Contributor role ID absent from lifecycle-identity.bicep" if not has_contributor else "CONTRIBUTOR ROLE FOUND")
-
-
-def check_min_replicas_zero_for_lifecycle_managed():
+def check_legacy_invariants():
+    usage = re.compile(r"secrets\.AZURE_CLIENT_SECRET|AZURE_CLIENT_SECRET\s*[:=]|client[_-]?secret\s*[:=]\s*\S", re.IGNORECASE)
+    hits = [f"{wf.name}:{n}" for wf in WORKFLOWS.glob("*.yml") for n, line in enumerate(read(wf).splitlines(), 1)
+            if not line.strip().startswith("#") and usage.search(line)]
+    check("[STATIC] no-azure-client-secret-in-workflows", not hits, "; ".join(hits) or "OIDC federation only")
     problems = []
     for env in ("dev", "staging", "demo"):
         data = json.loads(read(ENVIRONMENTS / env / "main.parameters.json"))["parameters"]
-        for key in ("backendMinReplicas", "frontendMinReplicas"):
-            if data.get(key, {}).get("value") != 0:
-                problems.append(f"{env}.{key} != 0")
-    check("min-replicas-zero-for-lifecycle-managed-envs", not problems, "; ".join(problems) or "dev/staging/demo backend+frontend minReplicas == 0")
-
-
-def check_prod_replica_policy_unchanged():
-    data = json.loads(read(ENVIRONMENTS / "prod" / "main.parameters.json"))["parameters"]
-    ok = data["backendMinReplicas"]["value"] == 2 and data["frontendMinReplicas"]["value"] == 2
-    check("prod-retains-production-replica-policy", ok, "prod min replicas still 2/2 (untouched by this phase)" if ok else "prod replica policy changed")
-
-
-def check_demo_nat_false_prod_nat_true():
-    demo = json.loads(read(ENVIRONMENTS / "demo" / "main.parameters.json"))["parameters"]
+        problems += [f"{env}.{k}" for k in ("backendMinReplicas", "frontendMinReplicas") if data.get(k, {}).get("value") != 0]
+    check("[STATIC] min-replicas-zero-non-prod", not problems, "; ".join(problems) or "dev/staging/demo minReplicas == 0")
     prod = json.loads(read(ENVIRONMENTS / "prod" / "main.parameters.json"))["parameters"]
-    check("demo-nat-remains-false", demo["enableNatGateway"]["value"] is False, str(demo["enableNatGateway"]["value"]))
-    check("prod-nat-remains-true", prod["enableNatGateway"]["value"] is True, str(prod["enableNatGateway"]["value"]))
+    check("[STATIC] prod-replica-policy-unchanged", prod["backendMinReplicas"]["value"] == 2 and prod["frontendMinReplicas"]["value"] == 2, "prod 2/2")
+    demo = json.loads(read(ENVIRONMENTS / "demo" / "main.parameters.json"))["parameters"]
+    check("[STATIC] demo-nat-false-prod-nat-true", demo["enableNatGateway"]["value"] is False and prod["enableNatGateway"]["value"] is True, "unchanged")
+    check("[STATIC] budget-amount-not-fabricated", re.search(r"param\s+monthlyAmount\s+int\s*=\s*\d", read(MODULES / "budget.bicep")) is None, "operator supplies the amount (H-14)")
+    pg = read(MODULES / "postgresql.bicep")
+    check("[STATIC] postgres-remains-private", "publicNetworkAccess: 'Disabled'" in pg, "R1 boundary intact")
 
 
-def check_lifecycle_state_storage_exists():
-    src = read(MODULES / "lifecycle-state-storage.bicep")
-    ok = "Microsoft.Storage/storageAccounts/tableServices/tables@" in src
-    check("lifecycle-state-storage-exists", ok, "Table resource declared" if ok else "MISSING")
+# ---- D-01 / D-06 ---------------------------------------------------------------
+
+def check_drift_corrections():
+    declared = set(_compiled("main.bicep")["parameters"])
+    undeclared = {env: sorted(set(json.loads(read(ENVIRONMENTS / env / "main.parameters.json"))["parameters"]) - declared)
+                  for env in ("dev", "demo", "staging", "prod")}
+    bad = {k: v for k, v in undeclared.items() if v}
+    check("[STATIC] D-06-every-parameter-file-matches-main.bicep", not bad, str(bad) if bad else "no undeclared parameters in any environment file")
+    cae = read(MODULES / "container-apps-environment.bicep")
+    check("[STATIC] D-01-workload-profiles-pinned", "workloadProfiles: workloadProfiles" in cae and "workloadProfileType: 'Consumption'" in cae, "Consumption workload profile pinned")
 
 
-def check_workflows_exist():
-    expected = {
-        "start workflow exists": "azure-lifecycle-start.yml",
-        "stop workflow exists": "azure-lifecycle-stop.yml",
-        "extend workflow exists": "azure-lifecycle-extend.yml",
-        "hold workflow exists": "azure-lifecycle-hold.yml",
-        "sweep workflow exists": "azure-lifecycle-nightly-sweep.yml",
-        "restart monitor exists": "azure-lifecycle-restart-monitor.yml",
-        "status workflow exists": "azure-lifecycle-status.yml",
-    }
-    for name, filename in expected.items():
-        check(name.replace(" ", "-"), (WORKFLOWS / filename).exists(), filename)
+# ---- V1-S1: no push/PR triggers on Azure-authority workflows ----------------------
+
+def check_triggers():
+    bad = []
+    for wf in AZURE_WORKFLOWS:
+        doc = _yaml(wf)
+        on = doc.get(True, doc.get("on")) or {}
+        keys = set(on) if isinstance(on, dict) else set(on if isinstance(on, list) else [on])
+        bad += [f"{wf.name}:{k}" for k in keys & {"push", "pull_request", "pull_request_target", "workflow_run"}]
+    check("[STATIC] V1-S1-no-push-or-pr-triggers-on-azure-workflows", not bad, "; ".join(bad) or "azure-* workflows are workflow_dispatch/schedule/workflow_call only")
 
 
-def check_concurrency_groups_present():
+# ---- V1-S2: mutations only via mutate_with_ownership ---------------------------------
+
+MUTATION = re.compile(r"\baz\s+(postgres\s+flexible-server\s+(start|stop|update|delete|restart)|containerapp\s+(job\s+)?(start|stop|update|delete|create|revision\s+(activate|deactivate))|deployment\s+(group|sub)\s+create|storage\s+entity\s+(delete))\b")
+
+
+def _functions_with_mutations(src: str) -> tuple[set[str], list[str]]:
+    """Returns (functions containing an az mutation, mutation lines outside any function)."""
+    inside: list[str] = []
+    found: set[str] = set()
+    stray: list[str] = []
+    depth = 0
+    for line in src.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\(\)\s*\{", line)
+        if m:
+            inside.append(m.group(1))
+            depth = 0
+        depth += line.count("{") - line.count("}") if inside else 0
+        if MUTATION.search(line):
+            if inside:
+                found.add(inside[-1])
+            else:
+                stray.append(stripped[:80])
+        if inside and depth <= 0 and not m:
+            inside.pop()
+        elif inside and m and depth <= 0:
+            inside.pop()
+    return found, stray
+
+
+def check_mutation_confinement():
+    ops = read(OPS)
+    ops_funcs, ops_stray = _functions_with_mutations(ops)
+    allowed_ops = {"postgres_start_wait", "postgres_stop_wait", "containerapp_start_wait", "containerapp_stop_wait", "_verify_job_start_wait"}
+    check("[STATIC] V1-S2-ops-mutations-only-in-wait-functions", ops_funcs <= allowed_ops and not ops_stray,
+          f"functions={sorted(ops_funcs)} stray={ops_stray}" if not (ops_funcs <= allowed_ops and not ops_stray) else f"mutations only in {sorted(ops_funcs)}")
+    corpus = ops + "\n".join(b for wf in AZURE_WORKFLOWS for b in _run_blocks(wf))
+    invoked_outside = []
+    for fn in ops_funcs:
+        for line in corpus.splitlines():
+            if re.search(rf"(^|\s){fn}\s+\"", line) and "mutate_with_ownership" not in line and not re.match(rf"^\s*{fn}\(\)", line):
+                invoked_outside.append(f"{fn}: {line.strip()[:70]}")
+    check("[STATIC] V1-S2-mutation-functions-only-called-through-mutate_with_ownership", not invoked_outside, "; ".join(invoked_outside) or "every wait-function call is wrapped")
+    wf_problems = []
+    for wf in AZURE_WORKFLOWS:
+        for block in _run_blocks(wf):
+            funcs, stray = _functions_with_mutations(block)
+            wf_problems += [f"{wf.name}: stray mutation '{s}'" for s in stray]
+            for fn in funcs:
+                if not re.search(rf"mutate_with_ownership\s.*\s{fn}(\s|$)", block):
+                    wf_problems.append(f"{wf.name}: {fn} never passed to mutate_with_ownership")
+    check("[STATIC] V1-S2-workflow-mutations-only-through-mutate_with_ownership", not wf_problems, "; ".join(wf_problems) or "no stray az mutation in any azure-* workflow")
+    deploy = "\n".join(_run_blocks(WORKFLOWS / "azure-deploy.yml"))
+    direct_guarded = deploy.count('if [ "$OWNED" = "true" ]') >= 2
+    check("[STATIC] deploy-direct-path-only-for-non-lifecycle-environments", direct_guarded, "direct calls only in the OWNED!=true (staging/prod) branch")
+
+
+def check_job_start_confinement():
+    lifecycle_blocks = "\n".join(b for wf in LIFECYCLE_WORKFLOWS for b in _run_blocks(wf))
+    check("[STATIC] no-job-start-in-lifecycle-workflows", "job start" not in lifecycle_blocks,
+          "start/stop/attest/reconcile/sweep/monitor never start any job directly (db-verify only via verify_job_run)")
+    ops = _non_comment(read(OPS))
+    starts = [l.strip() for l in ops.splitlines() if "containerapp job start" in l]
+    only_verify = len(starts) == 1 and "_verify_job_start_wait" in ops.split(starts[0])[0].rsplit("()", 1)[0][-60:]
+    check("[STATIC] ops-starts-only-the-db-verify-job", only_verify, f"starts={starts}")
+    overrides = [f"{wf.name}" for wf in AZURE_WORKFLOWS for b in _run_blocks(wf) for l in b.splitlines()
+                 if "job start" in l and re.search(r"--(image|command|args|env-vars|cpu|memory|yaml)\b", l)]
+    overrides += ["az_lifecycle_ops.sh" for l in starts if re.search(r"--(image|command|args|env-vars|cpu|memory|yaml)\b", l)]
+    check("[STATIC] no-job-start-overrides", not overrides, str(overrides) or "no start-time template override anywhere")
+    forbidden = [wf.name for wf in AZURE_WORKFLOWS if re.search(r"db-bootstrap\b[\s\S]{0,40}job start|job start[\s\S]{0,80}db-bootstrap", read(wf))]
+    check("[STATIC] bootstrap-job-never-started", not forbidden, str(forbidden) or "no workflow starts db-bootstrap")
+
+
+# ---- authority, retirement, external services ------------------------------------
+
+def check_authority_and_retirements():
+    bad = []
+    for wf in LIFECYCLE_WORKFLOWS:
+        for m in re.finditer(r"options:\s*\[([^\]]+)\]", read(wf)):
+            opts = {o.strip() for o in m.group(1).split(",")}
+            if opts & {"prod", "production", "staging"} and "action" not in read(wf)[max(0, m.start() - 200):m.start()]:
+                bad.append(f"{wf.name}: {sorted(opts)}")
+        if re.search(r"matrix:\s*\n\s*environment:\s*\[([^\]]*)\]", read(wf)):
+            envs = re.search(r"matrix:\s*\n\s*environment:\s*\[([^\]]*)\]", read(wf)).group(1)
+            if "staging" in envs or "prod" in envs:
+                bad.append(f"{wf.name}: matrix {envs}")
+    check("[STATIC] H-10-lifecycle-workflows-dev-demo-only", not bad, "; ".join(bad) or "no staging/prod in any lifecycle choice list or matrix")
+    ctrl = read(LIFECYCLE / "lifecycle_controller.py")
+    check("[STATIC] H-10-controller-authority-dev-demo", 'LIFECYCLE_MANAGED_ENVIRONMENTS = frozenset({"dev", "demo"})' in ctrl, "dev, demo only")
+    corpus = read(OPS) + "".join(read(wf) for wf in AZURE_WORKFLOWS)
+    check("[STATIC] H-9-suppression-toggling-retired", "alert_suppression_set" not in corpus and "alert-processing-rule update" not in corpus, "no suppression toggling remains")
+    roles = "".join(read(p) for p in AZCO_BICEP)
+    check("[STATIC] H-9-no-actionRules-write-permission", "AlertsManagement/actionRules/write" not in roles, "removed from AZCO roles")
+    cf = re.compile(r"api\.cloudflare\.com|X-Auth-Key|CLOUDFLARE_API|CF_API_TOKEN", re.IGNORECASE)
+    files = [OPS] + AZURE_WORKFLOWS + AZCO_BICEP + list(LIFECYCLE.glob("*.py"))
+    hits = [p.name for p in files if cf.search(read(p))]
+    check("[STATIC] H-6-no-cloudflare-credentials-or-api", not hits, str(hits) or "no Cloudflare API host, token or Global API Key anywhere")
+    check("[STATIC] api.noetva.ai-reserved", not any("api.noetva.ai" in read(p) for p in files), "no AZCO artifact creates or references api.noetva.ai")
+
+
+# ---- credential confinement and log hygiene -------------------------------------
+
+def check_verify_credential_confinement():
+    src = read(DBVERIFY / "verify_readonly.py")
+    tree = ast.parse(src)
+    imports = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module} | {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    bad = [m for m in imports if m and (m.startswith("azure.keyvault") or m.startswith("azure.mgmt") or m == "requests" or m == "urllib.request")]
+    creds = set(re.findall(r"\b(\w+Credential)\(", _non_comment(src)))
+    check("[STATIC] E5-verify-only-managed-identity-for-storage", creds == {"ManagedIdentityCredential"} and not bad,
+          f"credential classes={sorted(creds)} forbidden imports={bad}")
+    check("[STATIC] E5-no-imds-or-ambient-identity", not re.search(r"169\.254\.169\.254|IDENTITY_ENDPOINT|DefaultAzureCredential|MSI_ENDPOINT", src), "no raw IMDS or ambient credential use")
+    check("[STATIC] E5-client-id-pinned", "ManagedIdentityCredential(client_id=" in src, "token acquisition pinned to the id-dbverify client ID")
+    no_print_secrets = not re.search(r"(?<![\w.])print\([^)]*\b(dsn|key|password)\b", src, re.IGNORECASE)
+    check("[STATIC] verify-never-prints-dsn-or-key", no_print_secrets, "stdout carries executionName, prefix and status only")
+
+
+def check_log_hygiene():
     problems = []
-    for wf in ["azure-lifecycle-start.yml", "azure-lifecycle-stop.yml", "azure-lifecycle-extend.yml",
-               "azure-lifecycle-hold.yml", "azure-lifecycle-nightly-sweep.yml", "azure-lifecycle-restart-monitor.yml",
-               "azure-deploy.yml"]:
-        src = read(WORKFLOWS / wf)
-        if "concurrency:" not in src or "lifecycle-" not in src:
-            problems.append(wf)
-    check("concurrency-groups-present", not problems, "; ".join(problems) or "every lifecycle-affecting workflow declares a lifecycle-<env> concurrency group")
+    for wf in AZURE_WORKFLOWS:
+        src = read(wf)
+        if re.search(r"^\s*set\s+-[a-z]*x", src, re.MULTILINE):
+            problems.append(f"{wf.name}: set -x")
+        if "actions/upload-artifact" in src:
+            problems.append(f"{wf.name}: artifact upload")
+    if re.search(r"^\s*set\s+-[a-z]*x", read(OPS), re.MULTILINE):
+        problems.append("ops: set -x")
+    check("[STATIC] B-08-no-tracing-or-artifacts", not problems, "; ".join(problems) or "no set -x, no artifact upload in azure workflows")
+    raw = []
+    for wf in LIFECYCLE_WORKFLOWS:
+        for block in _run_blocks(wf):
+            for line in block.splitlines():
+                s = line.strip()
+                if s.startswith("az ") and "--output none" not in s and "-o none" not in s:
+                    raw.append(f"{wf.name}: {s[:60]}")
+    check("[STATIC] B-08-no-raw-az-output-in-lifecycle-logs", not raw, "; ".join(raw) or "every bare az call in lifecycle workflows is captured or --output none")
+    masked = all("secrets.AZURE_SUBSCRIPTION_ID" in read(wf) and "vars.AZURE_SUBSCRIPTION_ID" not in read(wf) for wf in LIFECYCLE_WORKFLOWS)
+    check("[STATIC] B-08-lifecycle-ids-from-masked-secrets", masked, "subscription/tenant/client IDs come from GitHub secrets (masked)")
 
 
-def check_ttl_bounds_exist():
-    src = read(LIFECYCLE / "lifecycle_controller.py")
-    ok = "TTL_MIN_HOURS = 1" in src and "TTL_MAX_HOURS = 12" in src
-    check("ttl-bounds-exist", ok, "TTL_MIN_HOURS=1, TTL_MAX_HOURS=12 in lifecycle_controller.py" if ok else "MISSING")
-
-
-def check_no_permanent_hold():
-    import yaml
-    data = yaml.safe_load(read(WORKFLOWS / "azure-lifecycle-hold.yml"))
-    inputs = data.get(True, data.get("on", {})).get("workflow_dispatch", {}).get("inputs", {})
-    has_required_absolute = inputs.get("holdUntilUtc", {}).get("required") is True
-    # The only declared inputs must be `environment` and `holdUntilUtc` --
-    # no additional boolean "disable shutdown forever" toggle can exist if
-    # it was never declared as an input at all.
-    extra_inputs = set(inputs.keys()) - {"environment", "holdUntilUtc"}
-    check("hold-requires-absolute-expiry", has_required_absolute, "holdUntilUtc is a required input")
-    check("no-permanent-hold-option", not extra_inputs, f"only environment/holdUntilUtc inputs declared, no permanent-hold toggle" if not extra_inputs else f"unexpected extra input(s): {extra_inputs}")
-
-
-def check_stop_checks_migration_and_postgres():
-    src = read(WORKFLOWS / "azure-lifecycle-stop.yml")
-    check("stop-checks-migration-job-state", "migration_job_is_running" in src or "migration-job-running" in src, "referenced in stop.yml")
-    check("stop-verifies-postgres-stopped", '"Stopped"' in src or "'Stopped'" in src, "polls for Stopped state before declaring DORMANT")
-
-
-def check_dormant_only_after_verification():
-    src = read(WORKFLOWS / "azure-lifecycle-stop.yml")
-    # The step that persists DORMANT (Noetva R4-I: "Persist DORMANT...")
-    # must appear strictly after the postgres-stop polling step in file
-    # order -- and it must actually be the lifecycle_apply_transition call
-    # that writes DORMANT, not merely a mention of the word.
-    stop_poll_idx = src.find('[ "$state" = "Stopped" ]')
-    dormant_idx = src.find("Persist DORMANT")
-    persists_dormant = re.search(r"lifecycle_apply_transition\s+\"\$env\"\s+DORMANT\b", src) is not None
-    check("dormant-recorded-only-after-postgres-stopped-check", 0 < stop_poll_idx < dormant_idx, f"poll@{stop_poll_idx} dormant@{dormant_idx}")
-    check("dormant-actually-persisted-via-apply-transition", persists_dormant, "lifecycle_apply_transition \"$env\" DORMANT is called in stop.yml" if persists_dormant else "MISSING")
-
-
-def check_failed_stop_exists():
-    src = read(LIFECYCLE / "lifecycle_controller.py")
-    ok = 'FAILED_STOP = "FAILED_STOP"' in src
-    check("failed-stop-state-exists", ok, "FAILED_STOP is a member of LifecycleState")
-
-
-def check_start_no_migration_no_seeders():
-    src = read(WORKFLOWS / "azure-lifecycle-start.yml")
-    # Look for an actual invocation (`python -m alembic ...` or a bare
-    # `alembic upgrade` shell command), not the workflow's own disclosure
-    # text ("Never runs 'alembic upgrade head'...") stating its absence.
-    has_migrate = re.search(r"(python\s+-m\s+alembic|^\s*alembic)\s+upgrade\s+head", src, re.MULTILINE) is not None
-    has_seeder = re.search(r"(python\s+-[mc]\s+.*demo_\w+_seeder|-m\s+app\.\S*demo_\w+_seeder)", src) is not None
-    check("start-does-not-run-migrations", not has_migrate, "no real alembic-upgrade invocation in start.yml (the disclosure comment stating this is not itself flagged)")
-    check("start-does-not-run-demo-seeders", not has_seeder, "no real demo_*_seeder invocation in start.yml")
-
-
-def check_cost_tags_present():
-    src = read(INFRA / "resources.bicep")
-    # Bicep only requires quoting a property key when it contains a
-    # character (like '-') that isn't valid in a bare identifier -- 'owner'
-    # and 'purpose' are legitimately unquoted (`owner: ...`), while
-    # 'lifecycle-policy' etc. must be quoted (`'lifecycle-policy': ...`).
-    # Check for either form, not just the quoted one.
-    required = ["lifecycle-policy", "auto-shutdown", "owner", "purpose", "customer-facing", "cost-center"]
-    missing = []
-    for t in required:
-        quoted = f"'{t}'" in src
-        bare = re.search(rf"(?<![\w'-]){re.escape(t)}\s*:", src) is not None
-        if not (quoted or bare):
-            missing.append(t)
-    check("cost-tags-present", not missing, "; ".join(missing) or "all required tag keys present in resources.bicep")
-
-
-def check_budget_amount_not_fabricated():
-    src = read(MODULES / "budget.bicep")
-    has_default = re.search(r"param\s+monthlyAmount\s+int\s*=\s*\d", src) is not None
-    check("budget-amount-not-fabricated", not has_default, "monthlyAmount has no default -- operator must supply it" if not has_default else "A DEFAULT AMOUNT WAS FOUND")
-
-
-def check_acr_tier_policy():
-    expectations = {"dev": "Basic", "demo": "Basic", "staging": "Premium", "prod": "Premium"}
+def check_workflow_permissions():
     problems = []
-    for env, expected in expectations.items():
-        data = json.loads(read(ENVIRONMENTS / env / "main.parameters.json"))["parameters"]
-        actual = data.get("acrSku", {}).get("value")
-        if actual != expected:
-            problems.append(f"{env}: expected {expected!r}, got {actual!r}")
-    check("acr-tier-policy-correct", not problems, "; ".join(problems) or "dev/demo=Basic, staging/prod=Premium")
+    for wf in AZURE_WORKFLOWS:
+        src = _non_comment(read(wf))
+        if "actions: write" in src:
+            problems.append(f"{wf.name}: actions: write")
+        if "gh workflow run" in src:
+            problems.append(f"{wf.name}: dispatches another workflow")
+        if ("deploy_runs_json" in src or "gh run " in src) and "actions: read" not in src:
+            problems.append(f"{wf.name}: queries runs without actions: read")
+    check("[STATIC] L-05-L-06-permissions-and-no-dispatch", not problems, "; ".join(problems) or "no actions:write, no dispatch; run queries have actions:read")
+    deploy = _yaml(WORKFLOWS / "azure-deploy.yml")
+    check("[STATIC] L-08-deploy-run-name-carries-environment", "inputs.environment" in str(deploy.get("run-name", "")), str(deploy.get("run-name")))
+    check("[STATIC] L-07-deploy-ensure-job-environment-bound", "environment" in deploy["jobs"]["ensure-environment-ready"], "ensure-environment-ready binds the GitHub environment")
+    check("[STATIC] L-06-deploy-not-in-lifecycle-concurrency-group", "lifecycle-" not in str(deploy.get("concurrency")), str(deploy.get("concurrency")))
 
 
-def check_acr_premium_only_features_gated():
-    src = read(MODULES / "acr.bicep")
-    ok = "isPremium ? {" in src and "retentionPolicy" in src
-    check("acr-premium-only-features-gated", ok, "retentionPolicy/quarantinePolicy/trustPolicy conditional on isPremium" if ok else "MISSING")
+# ---- RBAC and policy shape ----------------------------------------------------
+
+def check_rbac_shape():
+    roles = _non_comment("".join(read(p) for p in AZCO_BICEP))
+    acts = re.findall(r"'(Microsoft\.[A-Za-z./*]+)'", roles)
+    bad = [a for a in acts if a.endswith("/delete") or a.startswith("Microsoft.Authorization/") and "roleDefinitions" not in a and "roleAssignments" not in a and "policy" not in a
+           or "listkeys" in a.lower() or "listsecrets" in a.lower() or a == "Microsoft.App/jobs/write"]
+    check("[STATIC] L-17-no-delete-authorization-listkeys-listsecrets-jobwrite", not bad, str(bad) or "no destructive or credential-listing action in any AZCO role")
+    check("[STATIC] no-subscription-scope-role-assignment", "scope: subscription()" not in roles, "AZCO assignments are RG/resource scoped only")
+    storage = read(MODULES / "lifecycle-state-storage.bicep")
+    check("[STATIC] B-02-shared-key-disabled", "allowSharedKeyAccess: false" in storage, "Entra-only data access")
+    check("[STATIC] B-02-data-roles-at-object-scope", storage.count("scope: tables[i]") == 3 and storage.count("scope: evidenceContainers[i]") == 3, "table/container-scope assignments only")
+    check("[STATIC] H-16-immutability-unlocked", "immutableStorageWithVersioning" in storage and "Locked" not in storage and "/lock" not in storage, "version-level immutability present; no lock in source")
+    for path in (INFRA / "lifecycle-main.bicep", MODULES / "lifecycle-identity.bicep", MODULES / "verify-exec-identity.bicep"):
+        check(f"[STATIC] H-17-dev-demo-guard-{path.name}", "contains(['dev', 'demo'], e)" in read(path), "fail() on any other environment")
+    hb = read(MODULES / "lifecycle-heartbeat.bicep")
+    check("[STATIC] F-06-dcr-stamps-environment", 'Environment = "${w.env}"' in hb and "scope: dcr[i]" in hb, "transformation stamps Environment; writer scoped to its own DCR")
+    main = read(INFRA / "lifecycle-main.bicep")
+    check("[STATIC] dev-only-default", "param environments array = ['dev']" in main, "lifecycle-main defaults to dev only")
 
 
-def check_alert_suppression_module_exists_and_skips_prod():
-    module_exists = (MODULES / "lifecycle-alert-suppression.bicep").exists()
-    resources_src = read(INFRA / "resources.bicep")
-    skips_prod = "if (environmentName != 'prod')" in resources_src and "lifecycleAlertSuppression" in resources_src
-    check("alert-suppression-module-exists", module_exists, "modules/lifecycle-alert-suppression.bicep present")
-    check("alert-suppression-skips-prod", skips_prod, "conditional on environmentName != 'prod' in resources.bicep")
+VERIFIED_JOB_ARRAY_ALIASES = {  # read-only az provider alias listing, NOETVA-AZCO-G-FINAL
+    "Microsoft.App/jobs/template.containers[*]", "Microsoft.App/jobs/template.containers[*].env[*]",
+    "Microsoft.App/jobs/template.containers[*].volumeMounts[*]", "Microsoft.App/jobs/template.initContainers[*]",
+    "Microsoft.App/jobs/template.volumes[*]", "Microsoft.App/jobs/configuration.secrets[*]",
+    "Microsoft.App/jobs/configuration.registries[*]"}
 
 
-def check_alert_suppression_narrowly_scoped():
-    src = read(MODULES / "lifecycle-alert-suppression.bicep")
-    # Must filter to Container Apps platform metrics only -- never a bare
-    # resource-group-wide suppression with no resource-type filter, which
-    # would also catch Postgres/security signals.
-    ok = "MICROSOFT.APP/CONTAINERAPPS" in src and "'Platform'" in src
-    check("alert-suppression-narrowly-scoped", ok, "conditions filter to Platform + Microsoft.App/containerApps only")
+def check_policy_shape():
+    tpl = _compiled("modules/verify-job-policy.bicep")
+    definition = next(r for r in tpl["resources"] if r["type"] == "Microsoft.Authorization/policyDefinitions")
+    rule = json.dumps(definition["properties"]["policyRule"])
+    check("[STATIC] E1-policy-expressions-escaped", rule.count('"[[parameters(') >= 9 and '"[parameters(' not in rule, "policy expressions stored literally for the policy engine")
+    counted = set(re.findall(r'"count": \{"field": "([^"]+)"', rule))
+    check("[STATIC] E1-policy-uses-only-verified-array-aliases", counted <= VERIFIED_JOB_ARRAY_ALIASES, f"unverified: {sorted(counted - VERIFIED_JOB_ARRAY_ALIASES)}")
+    needed = ["template.containers[*].image", "template.containers[*].command", "template.containers[*].args", "configuration.secrets[*].value",
+              "configuration.secrets[*].keyVaultUrl", "configuration.registries[*].identity", "template.initContainers[*]", "template.volumes[*]", "configuration.triggerType"]
+    missing = [n for n in needed if n not in rule]
+    check("[STATIC] E1-policy-covers-contract-properties", not missing, f"missing: {missing}" if missing else "image, command, args, env, secrets, registries, init containers, volumes, trigger")
+    check("[STATIC] E1-policy-default-effect-deny", "param effect string = 'Deny'" in read(MODULES / "verify-job-policy.bicep"), "Deny by default")
 
 
-def check_lifecycle_role_no_monitoring_contributor():
-    src = read(MODULES / "lifecycle-identity.bicep")
-    # Exclude comment lines -- a disclosure comment stating this wildcard
-    # is deliberately NOT used must not itself trip the check (same class
-    # of false positive fixed earlier in this file and in R1's own
-    # static_architecture_checks.py).
-    non_comment_lines = "\n".join(
-        line for line in src.splitlines() if not line.strip().startswith("//")
-    )
-    monitoring_contributor_role_id = "749f88d5-cbae-40b8-bcfc-e573ddc772fa"
-    has_broad_role = monitoring_contributor_role_id in non_comment_lines or "Microsoft.AlertsManagement/*" in non_comment_lines
-    has_narrow_actions = "Microsoft.AlertsManagement/actionRules/read" in src and "Microsoft.AlertsManagement/actionRules/write" in src
-    check("lifecycle-role-no-monitoring-contributor", not has_broad_role, "Monitoring Contributor role ID absent from actual code (comment-only mentions are not flagged)" if not has_broad_role else "FOUND")
-    check("lifecycle-role-has-narrow-alert-actions", has_narrow_actions, "only actionRules/read+write granted")
+# ---- database verification (F-01, F-02, C-01) -----------------------------------
+
+def check_db_verify_contract():
+    sql = _non_comment(read(INFRA / "db-bootstrap" / "003_create_verify_role.sql"))
+    check("[STATIC] F-01-no-predefined-read-roles-granted", not re.search(r"\bGRANT\s+pg_(read_all_data|read_all_stats|monitor)\b", sql, re.IGNORECASE), "explicit SELECT grants only")
+    granted = set()
+    for privs in re.findall(r"GRANT\s+([A-Z ,]+?)\s+ON\b[^;]*TO\s+noetva_verify", sql, re.IGNORECASE):
+        granted |= {p.strip().upper() for p in privs.split(",")}
+    check("[STATIC] F-01-only-connect-usage-select-granted", granted and granted <= {"CONNECT", "USAGE", "SELECT"}, f"granted privileges: {sorted(granted)}")
+    check("[STATIC] F-01-no-password-literal", ":'verify_password'" in sql and not re.search(r"PASSWORD\s+'", sql), "password only via psql variable")
+    src = read(DBVERIFY / "verify_readonly.py")
+    fn = next(n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef) and n.name == "sorted_digest_list")
+    body = ast.unparse(fn)
+    check("[STATIC] C-01-digest-list-is-a-multiset", "set(" not in body and "sorted(items)" in body, "sorted list of every element, never a set")
+    spec = json.loads(read(DBVERIFY / "verify_spec_v1.json"))
+    check("[STATIC] C-01-spec-states-duplicates-retained", "INCLUDING DUPLICATES" in spec["encoding"]["sortedList"], spec["encoding"]["sortedList"][:80])
+    check("[STATIC] F-02-relationship-digest-exact-frozen-form", spec["encoding"]["relationshipDigest"].startswith("HMAC-SHA256(K, sortedList(fkHmacs))"), spec["encoding"]["relationshipDigest"])
+    check("[STATIC] F-02-reads-FROM-ONLY-under-serializable-read-only", "FROM ONLY" in src and "SERIALIZABLE" in src and "read_only = True" in src and "deferrable = True" in src, "one consistent snapshot, each row once")
+    dockerfile = read(DBVERIFY / "Dockerfile")
+    check("[STATIC] verify-image-base-digest-pinned", re.search(r"^FROM\s+\S+@sha256:[0-9a-f]{64}$", dockerfile, re.MULTILINE) is not None, "base image pinned by digest")
 
 
-def check_start_stop_toggle_suppression_correctly():
-    start_src = read(WORKFLOWS / "azure-lifecycle-start.yml")
-    stop_src = read(WORKFLOWS / "azure-lifecycle-stop.yml")
-    start_ok = "alert_suppression_set" in start_src and 'if: failure()' in start_src
-    stop_ok = "alert_suppression_set" in stop_src and 'if: failure()' in stop_src
-    check("start-toggles-suppression-with-failure-cleanup", start_ok, "start.yml calls alert_suppression_set and has an if:failure() cleanup step")
-    check("stop-toggles-suppression-with-failure-cleanup", stop_ok, "stop.yml calls alert_suppression_set and has an if:failure() cleanup step")
+# ---- V2: ETag-faithful fake az + real ops/CLI ---------------------------------------
 
-
-def check_apply_transition_cli_exists_and_pure_controller_unmodified():
-    cli_src = read(LIFECYCLE / "lifecycle_cli.py")
-    controller_src = read(LIFECYCLE / "lifecycle_controller.py")
-    has_apply = '"apply-transition"' in cli_src and "cmd_apply_transition" in cli_src
-    has_persist_metadata = '"persist-metadata"' in cli_src and "cmd_persist_metadata" in cli_src
-    # The pure controller must still contain zero Azure SDK / network I/O
-    # / shell execution / Storage Table I/O -- R4-I Section 6's hard
-    # boundary. A docstring MENTION of azure-data-tables (design intent)
-    # is fine; an actual import or subprocess call is not.
-    controller_lines_no_docstring_or_comment = "\n".join(
-        line for line in controller_src.splitlines()
-        if not line.strip().startswith(("#", '"', "'"))
-    )
-    no_io = not re.search(r"\bimport\s+(subprocess|requests|socket)\b|\bos\.system\(|azure\.data\.tables", controller_lines_no_docstring_or_comment)
-    check("apply-transition-cli-exists", has_apply, "lifecycle_cli.py exposes apply-transition, wired to lifecycle_controller.apply_transition()")
-    check("persist-metadata-cli-exists", has_persist_metadata, "lifecycle_cli.py exposes persist-metadata for non-transition updates")
-    check("lifecycle-controller-remains-pure", no_io, "no Azure SDK / subprocess / socket / os.system in lifecycle_controller.py's real code")
-
-
-def check_workflows_invoke_governed_persistence():
-    start_src = read(WORKFLOWS / "azure-lifecycle-start.yml")
-    stop_src = read(WORKFLOWS / "azure-lifecycle-stop.yml")
-    extend_src = read(WORKFLOWS / "azure-lifecycle-extend.yml")
-    hold_src = read(WORKFLOWS / "azure-lifecycle-hold.yml")
-
-    start_states = ["START_REQUESTED", "STARTING_DATABASE", "STARTING_APPLICATION", "VERIFYING", "READY", "FAILED_START"]
-    # The very first transition (lock acquisition) has no local $env yet --
-    # it addresses the environment directly via the workflow input.
-    missing_start = [s for s in start_states if not re.search(rf'lifecycle_apply_transition\s+"(\$env|\$\{{\{{\s*inputs\.environment\s*\}}\}})"\s+{s}\b', start_src)]
-    check("start-persists-every-required-state", not missing_start, "; ".join(missing_start) or "start.yml calls lifecycle_apply_transition for all 6 required states")
-
-    stop_states = ["DRAIN_REQUESTED", "STOPPING_APPLICATION", "STOPPING_DATABASE", "DORMANT", "FAILED_STOP"]
-    missing_stop = [s for s in stop_states if not re.search(rf'lifecycle_apply_transition\s+"\$env"\s+{s}\b', stop_src)]
-    check("stop-persists-every-required-state", not missing_stop, "; ".join(missing_stop) or "stop.yml calls lifecycle_apply_transition for all 5 required states")
-
-    # Start must persist the intent state BEFORE the corresponding az
-    # mutation call in the same step (Section 16's hard invariant) -- spot
-    # check the two combined persist+mutate steps.
-    db_step = re.search(r"STARTING_DATABASE.*?postgres_start", start_src, re.DOTALL)
-    app_step = re.search(r"STARTING_APPLICATION.*?containerapp_activate_revision", start_src, re.DOTALL)
-    check("start-persists-starting-database-before-postgres-start", db_step is not None, "STARTING_DATABASE persisted before postgres_start in file order")
-    check("start-persists-starting-application-before-revision-activate", app_step is not None, "STARTING_APPLICATION persisted before containerapp_activate_revision in file order")
-
-    stop_app_step = re.search(r"STOPPING_APPLICATION.*?containerapp_deactivate_revision", stop_src, re.DOTALL)
-    stop_db_step = re.search(r"STOPPING_DATABASE.*?postgres_stop", stop_src, re.DOTALL)
-    check("stop-persists-stopping-application-before-revision-deactivate", stop_app_step is not None, "STOPPING_APPLICATION persisted before containerapp_deactivate_revision in file order")
-    check("stop-persists-stopping-database-before-postgres-stop", stop_db_step is not None, "STOPPING_DATABASE persisted before postgres_stop in file order")
-
-    extend_ok = "lifecycle_persist_metadata" in extend_src and "--ttl-expires-at" in extend_src
-    hold_ok = "lifecycle_persist_metadata" in hold_src and "--hold-until" in hold_src
-    check("extend-persists-ttl-via-metadata-wrapper", extend_ok, "extend.yml calls lifecycle_persist_metadata --ttl-expires-at")
-    check("hold-persists-expiry-via-metadata-wrapper", hold_ok, "hold.yml calls lifecycle_persist_metadata --hold-until")
-
-
-def check_table_read_fails_closed():
-    src = read(LIFECYCLE / "az_lifecycle_ops.sh")
-    fn = re.search(r"lifecycle_table_read\(\)\s*\{.*?\n\}", src, re.DOTALL)
-    assert fn, "lifecycle_table_read function not found"
-    body = fn.group(0)
-    # Success path returns 0; the missing-row path (ResourceNotFound)
-    # returns 0 with "{}"; every OTHER path must return 1 (fail closed),
-    # not silently fall through to an implicit "{}"/DORMANT default.
-    has_success_path = 'echo "$output"' in body and "return 0" in body
-    has_missing_row_path = "ResourceNotFound" in body and 'echo "{}"' in body
-    has_fail_closed_path = body.strip().endswith("return 1\n}") or "return 1" in body.split("ResourceNotFound")[-1]
-    no_blind_fallback = "|| echo" not in body  # the old fail-open pattern must be gone
-    check("table-read-distinguishes-missing-row-from-failure", has_missing_row_path, "ResourceNotFound path returns {} + exit 0")
-    check("table-read-fails-closed-on-other-errors", has_fail_closed_path and no_blind_fallback, "every non-success, non-ResourceNotFound path returns 1, no blind '|| echo' fallback remains")
-
-
-def check_first_row_bootstrap_and_etag_paths_exist():
-    src = read(LIFECYCLE / "az_lifecycle_ops.sh")
-    has_insert = "lifecycle_table_insert()" in src and "entity insert" in src
-    has_etag_replace = "--if-match" in src and "entity replace" in src
-    has_persist_dispatch = "is_new_row" in src and "lifecycle_table_insert" in src and "lifecycle_table_write" in src
-    check("first-row-insert-path-exists", has_insert, "lifecycle_table_insert uses az storage entity insert (no --if-match -- Azure itself rejects a duplicate insert)")
-    check("existing-row-etag-conditional-path-exists", has_etag_replace, "lifecycle_table_write uses az storage entity replace --if-match")
-    check("persistence-wrapper-dispatches-insert-vs-replace-on-isNewRow", has_persist_dispatch, "_lifecycle_persist_result branches on isNewRow")
-
-
-def check_d2_federated_credential_loop_and_subjects():
-    identity_src = read(MODULES / "lifecycle-identity.bicep")
-    main_src = read(INFRA / "lifecycle-main.bicep")
-    has_loop = re.search(r"federatedIdentityCredentials@[\d-]+'\s*=\s*\[for\s+\w+\s+in\s+githubEnvironmentNames", identity_src) is not None
-    subject_correct = "subject: 'repo:${githubRepository}:environment:${envName}'" in identity_src or re.search(r"subject:\s*'repo:\$\{githubRepository\}:environment:\$\{\w+\}'", identity_src) is not None
-    default_envs = re.search(r"param\s+githubEnvironmentNames\s+array\s*=\s*\[([^\]]+)\]", main_src)
-    envs = [e.strip().strip("'") for e in default_envs.group(1).split("\n") if e.strip()] if default_envs else []
-    envs = [e for e in (x.strip().strip("'") for x in default_envs.group(1).replace("\n", ",").split(",")) if e] if default_envs else []
-    check("lifecycle-identity-loops-federated-credentials-per-environment", has_loop, "one federatedIdentityCredentials resource per githubEnvironmentNames entry (bicep for-loop)")
-    check("lifecycle-federated-credential-subject-uses-real-github-oidc-shape", subject_correct, "subject is repo:<repo>:environment:<name>, matching GitHub's own OIDC token claim")
-    check("lifecycle-main-default-environments-exactly-dev-staging-demo", set(envs) == {"dev", "staging", "demo"}, f"got {envs!r}")
-    check("lifecycle-main-default-excludes-prod", "prod" not in envs and "production" not in envs, f"got {envs!r}")
-
-
-def check_scheduled_matrix_workflows_bind_github_environment():
-    sweep_src = read(WORKFLOWS / "azure-lifecycle-nightly-sweep.yml")
-    monitor_src = read(WORKFLOWS / "azure-lifecycle-restart-monitor.yml")
-    sweep_ok = re.search(r"environment:\s*\$\{\{\s*matrix\.environment\s*\}\}", sweep_src) is not None
-    monitor_ok = re.search(r"environment:\s*\$\{\{\s*matrix\.environment\s*\}\}", monitor_src) is not None
-    check("nightly-sweep-binds-job-level-github-environment", sweep_ok, "job-level environment: ${{ matrix.environment }} present")
-    check("restart-monitor-binds-job-level-github-environment", monitor_ok, "job-level environment: ${{ matrix.environment }} present")
-
-
-def check_restart_monitor_persists_classification():
-    src = read(WORKFLOWS / "azure-lifecycle-restart-monitor.yml")
-    has_ok_clear = re.search(r'OK\)\s*\n\s*echo[^\n]*\n\s*lifecycle_persist_metadata[\s\S]*?--last-error\s+""', src) is not None
-    has_suspected_persist = "TRANSIENT_MAINTENANCE_SUSPECTED" in src and re.search(r"TRANSIENT_MAINTENANCE_SUSPECTED\)[\s\S]*?lifecycle_persist_metadata", src) is not None
-    has_unexpected_persist = re.search(r"UNEXPECTED_RESTART\)[\s\S]*?lifecycle_persist_metadata", src) is not None
-    check("restart-monitor-persists-ok-clears-lasterror", has_ok_clear, "OK branch calls lifecycle_persist_metadata --last-error \"\"")
-    check("restart-monitor-persists-suspected-classification", has_suspected_persist, "TRANSIENT_MAINTENANCE_SUSPECTED branch persists it to lastError")
-    check("restart-monitor-persists-unexpected-restart-classification", has_unexpected_persist, "UNEXPECTED_RESTART branch persists a description to lastError")
-
-
-FAKE_AZ_STUB = r'''#!/usr/bin/env bash
-set -euo pipefail
-if [ "$1" = "storage" ] && [ "$2" = "entity" ]; then
-  op="$3"; shift 3
-  partition=""; row=""; ifmatch=""
-  declare -a kvs=()
-  in_entity=false
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --entity) in_entity=true; shift; continue ;;
-      --if-match) ifmatch="$2"; in_entity=false; shift 2; continue ;;
-      --partition-key) partition="$2"; in_entity=false; shift 2; continue ;;
-      --row-key) row="$2"; in_entity=false; shift 2; continue ;;
-      --account-name|--table-name|--auth-mode|--output)
-        in_entity=false; shift 2; continue ;;
-      *)
-        if $in_entity; then
-          case "$1" in
-            PartitionKey=*) partition="${1#PartitionKey=}" ;;
-            RowKey=*) row="${1#RowKey=}" ;;
-            *) kvs+=("$1") ;;
-          esac
-        fi
-        shift
-        ;;
-    esac
-  done
-  file="$FAKE_TABLE_DIR/${partition}-${row}.json"
-  case "$op" in
-    show)
-      if [ ! -f "$file" ]; then
-        echo '{"odata.error":{"code":"ResourceNotFound","message":{"value":"The specified resource does not exist."}}}' >&2
-        exit 1
-      fi
-      cat "$file"
-      exit 0
-      ;;
-    insert)
-      if [ -f "$file" ]; then
-        echo "Conflict: entity already exists" >&2
-        exit 1
-      fi
-      python3 - "$file" "${kvs[@]}" <<'PYEOF'
-import json, sys
-path = sys.argv[1]
-data = {}
-for kv in sys.argv[2:]:
-    k, _, v = kv.partition("=")
-    data[k] = v
-data["etag"] = "W/\"1\""
-json.dump(data, open(path, "w"))
-PYEOF
-      exit 0
-      ;;
-    replace)
-      if [ ! -f "$file" ]; then
-        echo "Not found" >&2
-        exit 1
-      fi
-      current_etag=$(python3 -c "import json;print(json.load(open('$file')).get('etag',''))")
-      if [ "$current_etag" != "$ifmatch" ]; then
-        echo "Precondition Failed (412): etag mismatch" >&2
-        exit 1
-      fi
-      next_n=$(python3 -c "import json,re;e=json.load(open('$file')).get('etag','W/\"1\"');m=re.search(r'\d+',e);print(int(m.group())+1 if m else 2)")
-      python3 - "$file" "$next_n" "${kvs[@]}" <<'PYEOF'
-import json, sys
-path = sys.argv[1]
-n = sys.argv[2]
-data = {}
-for kv in sys.argv[3:]:
-    k, _, v = kv.partition("=")
-    data[k] = v
-data["etag"] = f'W/"{n}"'
-json.dump(data, open(path, "w"))
-PYEOF
-      exit 0
-      ;;
-  esac
-fi
-echo "fake az: unsupported command: $*" >&2
-exit 1
+FAKE_AZ = r'''#!/usr/bin/env python3
+"""Fake az for the AZCO V2 suite. ETag-faithful to az CLI 2.84:
+an empty or '*' --if-match is an UNCONDITIONAL replace; a missing row is
+exit 3 + ResourceNotFound; a missing table is exit 3 + TableNotFound.
+Models table-scope RBAC via FAKE_ALLOWED_TABLES."""
+import json, os, sys
+from pathlib import Path
+a = sys.argv[1:]
+root = Path(os.environ["FAKE_TABLE_DIR"])
+log = root / "calls.log"
+with open(log, "a") as fh:
+    fh.write(" ".join(a) + "\n")
+def opt(name):
+    return a[a.index(name) + 1] if name in a else None
+if a[:2] == ["storage", "entity"]:
+    op, table = a[2], opt("--table-name")
+    allowed = os.environ.get("FAKE_ALLOWED_TABLES", "").split(",")
+    if table not in allowed:
+        print("AuthorizationPermissionMismatch: This request is not authorized to perform this operation.", file=sys.stderr); sys.exit(1)
+    if table not in os.environ.get("FAKE_EXISTING_TABLES", "").split(","):
+        print("(TableNotFound) The table specified does not exist.", file=sys.stderr); sys.exit(3)
+    tdir = root / table; tdir.mkdir(exist_ok=True)
+    fail_flag = root / "fail-next-write"
+    if op == "show":
+        f = tdir / f"{opt('--partition-key')}-{opt('--row-key')}.json"
+        if not f.exists():
+            print("(ResourceNotFound) The specified resource does not exist.", file=sys.stderr); sys.exit(3)
+        print(f.read_text()); sys.exit(0)
+    ent = a[a.index("--entity") + 1:]
+    stop = next((i for i, v in enumerate(ent) if v.startswith("--")), len(ent))
+    kv = dict(x.split("=", 1) for x in ent[:stop])
+    f = tdir / f"{kv['PartitionKey']}-{kv['RowKey']}.json"
+    if fail_flag.exists():
+        fail_flag.unlink(); print("transient failure", file=sys.stderr); sys.exit(1)
+    if op == "insert":
+        if f.exists():
+            print("(EntityAlreadyExists) 409", file=sys.stderr); sys.exit(1)
+        kv["etag"] = 'W/"1"'; f.write_text(json.dumps(kv)); sys.exit(0)
+    if op == "replace":
+        if not f.exists():
+            print("(ResourceNotFound)", file=sys.stderr); sys.exit(3)
+        cur = json.loads(f.read_text()); im = opt("--if-match")
+        if im not in (None, "", "*") and im != cur["etag"]:
+            print("(UpdateConditionNotSatisfied) 412", file=sys.stderr); sys.exit(1)
+        n = int(cur["etag"].split('"')[1]) + 1
+        kv["etag"] = f'W/"{n}"'; f.write_text(json.dumps(kv)); sys.exit(0)
+print("fake az: unsupported: " + " ".join(a), file=sys.stderr); sys.exit(1)
 '''
 
-ORCHESTRATION_SCRIPT = r'''
-set -euo pipefail
-source "%(lifecycle_dir)s/az_lifecycle_ops.sh"
+V2_SCRIPT = r'''
+set -uo pipefail
+source "%(ops)s"
+# ops.sh enables errexit for workflow steps; the suite asserts expected
+# refusals itself, so it must not abort on them.
+set +e
+export NOETVA_LIFECYCLE_ACTOR=v2
+result() { echo "RESULT $1 $2"; }
 
-echo "=== 1 ==="
-lifecycle_apply_transition dev START_REQUESTED test-actor --workflow-run-id run1
-lifecycle_apply_transition dev STARTING_DATABASE test-actor --workflow-run-id run1
-lifecycle_apply_transition dev STARTING_APPLICATION test-actor --workflow-run-id run1
-lifecycle_apply_transition dev VERIFYING test-actor --workflow-run-id run1
-lifecycle_apply_transition dev READY test-actor --workflow-run-id run1 --ttl-expires-at 2026-09-10T00:00:00+00:00
-echo "---after-start---"
-lifecycle_table_read dev
+# 1 absent row vs missing table vs unauthorized table (L-20, B-02)
+out=$(lifecycle_row_read dev state) && [ "$out" = "{}" ] && result absent-row-is-empty-json PASS || result absent-row-is-empty-json FAIL
+lifecycle_row_read demo state >/dev/null 2>&1 && result missing-table-is-a-failure FAIL || result missing-table-is-a-failure PASS
+NOETVA_LIFECYCLE_STORAGE_ACCOUNT=x FAKE_ALLOWED_TABLES=noetvalifecycledev lifecycle_row_read demo state >/dev/null 2>&1 && result cross-env-read-refused FAIL || result cross-env-read-refused PASS
+lifecycle_require_env staging 2>/dev/null && result staging-unrepresentable FAIL || result staging-unrepresentable PASS
+lifecycle_require_env prod 2>/dev/null && result prod-unrepresentable FAIL || result prod-unrepresentable PASS
 
-echo "=== 2 ==="
-lifecycle_persist_metadata dev test-actor --workflow-run-id run2 --ttl-expires-at 2026-09-10T02:00:00+00:00
-echo "---after-extend---"
-lifecycle_table_read dev
+# 2 uninitialized: no transition without adoption (A-05)
+NOETVA_OPERATION_ID=x NOETVA_FENCING_TOKEN=1 lifecycle_transition dev START_REQUESTED >/dev/null 2>&1 && result uninitialized-refuses-transition FAIL || result uninitialized-refuses-transition PASS
 
-echo "=== 3 ==="
-lifecycle_apply_transition dev DRAIN_REQUESTED test-actor --workflow-run-id run3
-lifecycle_apply_transition dev STOPPING_APPLICATION test-actor --workflow-run-id run3
-lifecycle_apply_transition dev STOPPING_DATABASE test-actor --workflow-run-id run3
-lifecycle_apply_transition dev DORMANT test-actor --workflow-run-id run3 --db-auto-restart-risk-at 2026-09-17T00:00:00+00:00
-echo "---after-stop---"
-lifecycle_table_read dev
+# 3 adoption (insert-only) then empty-ETag write refused BEFORE az (L-19)
+ev='{"rowAbsent":true,"postgresState":"Stopped","frontendRunningStatus":"Stopped","backendRunningStatus":"Stopped","jobExecutionsNonTerminal":0,"managedEnvironmentPresent":true}'
+ent=$(lc_cli adopt-dormant --environment dev --confirm ADOPT-DORMANT-dev --actor v2 --evidence-json "$ev" | jq -c .entity)
+lifecycle_row_write dev state "$ent" INSERT && result adopt-inserts-dormant PASS || result adopt-inserts-dormant FAIL
+lifecycle_row_write dev state "$ent" INSERT 2>/dev/null && result second-insert-409 FAIL || result second-insert-409 PASS
+before=$(wc -l < "$FAKE_TABLE_DIR/calls.log")
+lifecycle_row_write dev state "$ent" "" 2>/dev/null && result empty-etag-refused FAIL || result empty-etag-refused PASS
+lifecycle_row_write dev state "$ent" "*" 2>/dev/null && result wildcard-etag-refused FAIL || result wildcard-etag-refused PASS
+after=$(wc -l < "$FAKE_TABLE_DIR/calls.log")
+[ "$before" = "$after" ] && result unconditional-write-never-reaches-az PASS || result unconditional-write-never-reaches-az FAIL
 
-echo "=== 4 ==="
-if lifecycle_apply_transition dev READY test-actor --workflow-run-id run4; then
-  echo "ILLEGAL TRANSITION NOT REJECTED" >&2
-  exit 1
-fi
-echo "---illegal-transition-rejected---"
+# 4 START ownership, write-ahead intent, outcome, transitions (B-04)
+ownership_acquire dev START >/dev/null && result start-ownership-acquired PASS || result start-ownership-acquired FAIL
+lifecycle_transition dev START_REQUESTED && lifecycle_transition dev STARTING_DATABASE && result owned-transitions PASS || result owned-transitions FAIL
+mut_ok() { touch "$FAKE_TABLE_DIR/mutated-ok"; return 0; }
+mutate_with_ownership dev pg_start pg mut_ok && [ -f "$FAKE_TABLE_DIR/mutated-ok" ] && result mutation-with-intent-and-outcome PASS || result mutation-with-intent-and-outcome FAIL
+p=$(lifecycle_row_read dev ownership | jq -r '.pendingMutationId // ""'); [ -z "$p" ] && result outcome-clears-intent PASS || result outcome-clears-intent FAIL
 
-echo "=== 5 ==="
-lifecycle_apply_transition staging START_REQUESTED test-actor --workflow-run-id run5
-echo "---second-env-bootstrap-ok---"
-lifecycle_table_read staging
+# 5 monitor cannot take over an active START (B-04 proof obligation)
+saved_op=$NOETVA_OPERATION_ID saved_tok=$NOETVA_FENCING_TOKEN
+( ownership_acquire dev CONTAINMENT >/dev/null 2>&1 ) && result containment-refused-during-start FAIL || result containment-refused-during-start PASS
 
-echo "=== 6 ==="
-lifecycle_apply_transition dev START_REQUESTED test-actor --workflow-run-id run6
-lifecycle_apply_transition dev STARTING_DATABASE test-actor --workflow-run-id run6
-lifecycle_apply_transition dev FAILED_START test-actor --workflow-run-id run6 --error "postgres did not become Ready"
-echo "---after-failed-start---"
-lifecycle_table_read dev
+# 6 intent-write failure => mutation NOT issued (F-03)
+touch "$FAKE_TABLE_DIR/fail-next-write"
+mut_marker() { touch "$FAKE_TABLE_DIR/mutated-despite-failed-intent"; return 0; }
+mutate_with_ownership dev pg_stop pg mut_marker 2>/dev/null; [ ! -f "$FAKE_TABLE_DIR/mutated-despite-failed-intent" ] && result failed-intent-blocks-mutation PASS || result failed-intent-blocks-mutation FAIL
 
-echo "=== 7 ==="
-stale_row=$(lifecycle_table_read dev)
-lifecycle_apply_transition dev START_REQUESTED test-actor --workflow-run-id run7
-stale_entity=$(python3 "%(lifecycle_dir)s/lifecycle_cli.py" apply-transition --environment dev --current-row-json "$stale_row" --target START_REQUESTED --actor test-actor | jq -c '.entity')
-stale_etag=$(echo "$stale_row" | jq -r '.etag // ""')
-if lifecycle_table_write dev "$stale_entity" "$stale_etag" 2>/dev/null; then
-  echo "ETAG CONFLICT NOT DETECTED" >&2
-  exit 1
-fi
-echo "---etag-conflict-rejected---"
+# 7 ambiguous outcome => OUTCOME_UNKNOWN, no release, no acquire (F-03)
+mut_unknown() { return 2; }
+mutate_with_ownership dev pg_start pg mut_unknown 2>/dev/null; rc=$?
+cond=$(lifecycle_row_read dev ownership | jq -r .condition)
+[ "$rc" = "2" ] && [ "$cond" = "OUTCOME_UNKNOWN" ] && result ambiguous-outcome-is-unknown PASS || result ambiguous-outcome-is-unknown FAIL
+ownership_release dev >/dev/null 2>&1 && result unknown-blocks-release FAIL || result unknown-blocks-release PASS
+( NOETVA_OPERATION_ID= ownership_acquire dev CONTAINMENT >/dev/null 2>&1 ) && result unknown-blocks-containment FAIL || result unknown-blocks-containment PASS
+( ownership_acquire dev STOP >/dev/null 2>&1 ) && result unknown-blocks-any-acquire FAIL || result unknown-blocks-any-acquire PASS
+
+# 8 a run killed mid-mutation leaves its intent pending (cancellation never releases)
+lifecycle_row_write demo-unused x x x 2>/dev/null
+own_clean='{}'
+rm -f "$FAKE_TABLE_DIR/noetvalifecycledev/noetva-ownership.json"
+ownership_acquire dev START >/dev/null
+bash -c 'source "%(ops)s"; mut_kill() { kill -9 $$; }; mutate_with_ownership dev pg_start pg mut_kill' >/dev/null 2>&1
+pend=$(lifecycle_row_read dev ownership | jq -r '.pendingMutationId // ""')
+[ -n "$pend" ] && result killed-run-leaves-intent-pending PASS || result killed-run-leaves-intent-pending FAIL
+( ownership_acquire dev CONTAINMENT >/dev/null 2>&1 ) && result killed-run-blocks-everyone FAIL || result killed-run-blocks-everyone PASS
+
+# 9 stale ETag on the state row is a 412 abort (no retry)
+row=$(lifecycle_row_read dev state)
+stale=$(echo "$row" | jq -r .etag)
+lifecycle_row_write dev state "$(echo "$row" | jq -c 'del(.etag)')" "$stale" >/dev/null && \
+lifecycle_row_write dev state "$(echo "$row" | jq -c 'del(.etag)')" "$stale" 2>/dev/null && result stale-etag-412 FAIL || result stale-etag-412 PASS
 '''
 
 
-def check_orchestration_end_to_end_with_fake_azure():
-    """Noetva R4-I Section 32/34: proves, with NO real Azure dependency
-    (a fake `az` stub simulating exactly the `storage entity
-    show|insert|replace` subset az_lifecycle_ops.sh actually calls), that
-    the real lifecycle_apply_transition/lifecycle_persist_metadata shell
-    wrappers and the real lifecycle_cli.py genuinely persist a full
-    START chain to READY, a metadata-only Extend, a full STOP chain to
-    DORMANT, a FAILED_START with a real error message, an illegal
-    transition rejection, first-row bootstrap for two independent
-    environments, and a real ETag-conflict rejection at the
-    `--if-match` layer. This exercises the actual shipped shell/Python
-    code, not a reimplementation of it."""
-    import stat
-    import tempfile
-
+def check_v2_shim_integration():
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
-        fake_az = tmp_path / "az"
-        fake_az.write_text(FAKE_AZ_STUB)
-        fake_az.chmod(fake_az.stat().st_mode | stat.S_IEXEC)
-        table_dir = tmp_path / "table"
-        table_dir.mkdir()
-
-        env = dict(__import__("os").environ)
-        env["PATH"] = f"{tmp}:{env['PATH']}"
-        env["FAKE_TABLE_DIR"] = str(table_dir)
-        env["NOETVA_LIFECYCLE_STORAGE_ACCOUNT"] = "fakeaccount"
-
-        script = ORCHESTRATION_SCRIPT % {"lifecycle_dir": str(LIFECYCLE)}
-        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
-        output = proc.stdout + proc.stderr
-        ran_clean = proc.returncode == 0
-
-        def section(a, b=None):
-            try:
-                s = output.split(a, 1)[1]
-                return s.split(b, 1)[0] if b else s
-            except IndexError:
-                return ""
-
-        after_start = section("---after-start---", "=== 2 ===")
-        after_extend = section("---after-extend---", "=== 3 ===")
-        after_stop = section("---after-stop---", "=== 4 ===")
-        after_failed_start = section("---after-failed-start---", "=== 7 ===")
-
-        check("orchestration-ran-without-unexpected-error", ran_clean, "fake-Azure orchestration script exited 0" if ran_clean else f"FAILED (exit {proc.returncode}): {output[-1000:]}")
-        check("orchestration-start-chain-reaches-ready-with-ttl", '"state": "READY"' in after_start and '"ttlExpiresAt": "2026-09-10T00:00:00+00:00"' in after_start, "full START chain persisted state=READY with the merged ttlExpiresAt")
-        check("orchestration-extend-updates-ttl-without-changing-state", '"ttlExpiresAt": "2026-09-10T02:00:00+00:00"' in after_extend and '"state": "READY"' in after_extend, "Extend updated ttlExpiresAt only, state remained READY")
-        check("orchestration-stop-chain-reaches-dormant-with-restart-risk", '"state": "DORMANT"' in after_stop and '"dbAutoRestartRiskAt": "2026-09-17T00:00:00+00:00"' in after_stop, "full STOP chain persisted state=DORMANT with the merged dbAutoRestartRiskAt")
-        check("orchestration-illegal-transition-rejected", "---illegal-transition-rejected---" in output, "DORMANT -> READY refused end-to-end through the real shell+CLI path")
-        check("orchestration-second-environment-bootstraps-independently", "---second-env-bootstrap-ok---" in output, "staging's first-ever Start bootstraps independently of dev's row")
-        check("orchestration-failed-start-persists-with-error-message", '"state": "FAILED_START"' in after_failed_start and '"lastError": "postgres did not become Ready"' in after_failed_start, "FAILED_START persisted with the specific error message, not merely logged")
-        check("orchestration-etag-conflict-rejected-at-if-match-layer", "---etag-conflict-rejected---" in output, "a write against a stale ETag is rejected by the real --if-match mechanism, not silently clobbered")
+        fake = tmp_path / "bin" / "az"
+        fake.parent.mkdir()
+        fake.write_text(FAKE_AZ)
+        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+        tables = tmp_path / "tables"
+        tables.mkdir()
+        env = dict(os.environ)
+        env.update({"PATH": f"{fake.parent}:{env['PATH']}", "FAKE_TABLE_DIR": str(tables), "NOETVA_LIFECYCLE_STORAGE_ACCOUNT": "fakeaccount",
+                    "FAKE_ALLOWED_TABLES": "noetvalifecycledev", "FAKE_EXISTING_TABLES": "noetvalifecycledev",
+                    "PYTHONDONTWRITEBYTECODE": "1", "GITHUB_RUN_ID": "v2-run"})
+        env.pop("GITHUB_ENV", None)
+        proc = subprocess.run(["bash", "-c", V2_SCRIPT % {"ops": str(OPS)}], capture_output=True, text=True, env=env, timeout=600)
+        found = re.findall(r"^RESULT (\S+) (PASS|FAIL)$", proc.stdout, re.MULTILINE)
+        if not found:
+            check("[SHIM] V2-suite-ran", False, (proc.stdout + proc.stderr)[-800:])
+        for name, verdict in found:
+            check(f"[SHIM] V2-{name}", verdict == "PASS", verdict)
+        expected = len(set(re.findall(r"result ([a-z0-9-]+) (?:PASS|FAIL)", V2_SCRIPT)))
+        check("[SHIM] V2-all-scenarios-reported", len(found) == expected, f"{len(found)}/{expected} scenarios reported")
 
 
-def check_r1_security_boundaries_intact():
-    # Spot check: R1's role-assignments.bicep and postgresql.bicep are
-    # byte-for-byte untouched (not merely "still present").
-    import hashlib
-    checks_ok = True
-    # These are structural re-checks, not hash pins (hashes were recorded
-    # in the entry-gate verification, not duplicated here to avoid drift);
-    # confirm the key invariants still hold textually.
-    ra = read(MODULES / "role-assignments.bicep")
-    pg = read(MODULES / "postgresql.bicep")
-    checks_ok = checks_ok and "publicNetworkAccess: 'Disabled'" in pg
-    checks_ok = checks_ok and "acrPullRoleId" in ra
-    check("r1-security-boundaries-intact", checks_ok, "Postgres still private-only; R1 role assignments still present")
-
-
-check_bicep_compiles()
-check_no_production_in_generic_workflows()
-check_no_client_secrets_in_workflows()
-check_lifecycle_identity_not_owner_or_broad_contributor()
-check_min_replicas_zero_for_lifecycle_managed()
-check_prod_replica_policy_unchanged()
-check_demo_nat_false_prod_nat_true()
-check_lifecycle_state_storage_exists()
-check_workflows_exist()
-check_concurrency_groups_present()
-check_ttl_bounds_exist()
-check_no_permanent_hold()
-check_stop_checks_migration_and_postgres()
-check_dormant_only_after_verification()
-check_failed_stop_exists()
-check_start_no_migration_no_seeders()
-check_cost_tags_present()
-check_budget_amount_not_fabricated()
-check_acr_tier_policy()
-check_acr_premium_only_features_gated()
-check_alert_suppression_module_exists_and_skips_prod()
-check_alert_suppression_narrowly_scoped()
-check_lifecycle_role_no_monitoring_contributor()
-check_start_stop_toggle_suppression_correctly()
-check_apply_transition_cli_exists_and_pure_controller_unmodified()
-check_workflows_invoke_governed_persistence()
-check_table_read_fails_closed()
-check_first_row_bootstrap_and_etag_paths_exist()
-check_d2_federated_credential_loop_and_subjects()
-check_scheduled_matrix_workflows_bind_github_environment()
-check_restart_monitor_persists_classification()
-check_orchestration_end_to_end_with_fake_azure()
-check_r1_security_boundaries_intact()
+ALL = [check_bicep_compiles, check_legacy_invariants, check_drift_corrections, check_triggers, check_mutation_confinement,
+       check_job_start_confinement, check_authority_and_retirements, check_verify_credential_confinement, check_log_hygiene,
+       check_workflow_permissions, check_rbac_shape, check_policy_shape, check_db_verify_contract, check_v2_shim_integration]
 
 
 def main() -> int:
+    for fn in ALL:
+        try:
+            fn()
+        except Exception as exc:  # a crashing check is a failing check
+            check(f"{fn.__name__}-executed", False, f"{type(exc).__name__}: {exc}")
     failed = 0
     for name, passed, detail in results:
-        status = "PASS" if passed else "FAIL"
-        if not passed:
-            failed += 1
-        print(f"[{status}] {name}: {detail}")
+        failed += 0 if passed else 1
+        print(f"[{'PASS' if passed else 'FAIL'}] {name}: {detail}")
     print(f"\n{len(results) - failed}/{len(results)} checks passed.")
     return 1 if failed else 0
 
