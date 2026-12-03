@@ -134,6 +134,14 @@ class LifecycleRow:
     integrity_observed_content_fingerprint: str | None = None
     integrity_observed_schema_fingerprint: str | None = None
     integrity_observed_execution_name: str | None = None
+    # CDD-096 s.9.3: protected record of the last reconciliation verdict,
+    # written by id-lifecycle into the state row BEFORE the ownership clear.
+    last_reconciliation_at: datetime | None = None
+    last_reconciliation_kind: str | None = None
+    last_reconciliation_target: str | None = None
+    last_reconciliation_mutation_id: str | None = None
+    last_reconciliation_verdict: str | None = None
+    last_reconciliation_detail: str | None = None
 
 
 def validate_environment(environment: str) -> None:

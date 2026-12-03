@@ -74,17 +74,13 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: STARTING_VERIFYING_DATA -- fingerprint must equal the recorded one BEFORE apps start
+      - name: STARTING_VERIFYING_DATA -- run db-verify (evidence only; the state row is written under the lifecycle login)
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
           evidence=$(verify_job_run "$ENV_NAME" "$RG")
-          # F9: persisted in one conditional write. A mismatch records FAILED_START
-          # with its evidence and preserves the trusted fingerprint.
-          lifecycle_record_start_verification "$ENV_NAME" "$evidence" \
-            || { echo "::error::data verification did not equal the trusted fingerprint (or no baseline exists)"; exit 1; }
+          echo "$evidence" > "$RUNNER_TEMP/start-evidence.json"
           echo "NOETVA_VERIFY_EXECUTION=$(lc_json "$evidence" "d['executionName']")" >> "$GITHUB_ENV"
-          echo "::notice::content fingerprint equals the recorded value"
 
       - name: Azure login (environment lifecycle identity)
         uses: azure/login@v2
@@ -97,6 +93,12 @@ jobs:
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
+          # F9: persisted in one conditional write by id-lifecycle, the ONLY writer of
+          # the protected state table (CDD-096 s.9.4). A mismatch records FAILED_START
+          # with its evidence and preserves the trusted fingerprint.
+          lifecycle_record_start_verification "$ENV_NAME" "$(cat "$RUNNER_TEMP/start-evidence.json")" \
+            || { echo "::error::data verification did not equal the trusted fingerprint (or no baseline exists)"; exit 1; }
+          echo "::notice::content fingerprint equals the recorded value"
           lifecycle_transition "$ENV_NAME" STARTING_APPLICATION
           for app in backend frontend; do
             name="noetva-${ENV_NAME}-eus2-${app}"

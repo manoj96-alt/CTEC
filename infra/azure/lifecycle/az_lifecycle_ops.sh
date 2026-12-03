@@ -60,11 +60,20 @@ lifecycle_export() {  # persist PUBLIC-SAFE operation context across workflow st
   if [ -n "${GITHUB_ENV:-}" ]; then echo "$name=$value" >> "$GITHUB_ENV"; fi
 }
 
-# ---- per-environment Table Storage (B-02) ----------------------------------
+# ---- per-environment Table Storage (B-02; CDD-096 s.9) ------------------------
+# Two tables per environment. `state` (trusted fingerprint, integrity, READY,
+# reconciliation record) lives in the PROTECTED noetvalifecycle<env> table that
+# only id-lifecycle-<env> may write; the coordination row `ownership` lives in
+# noetvaownership<env>. Any other row key is refused. No write ever spans both
+# tables: each row is written alone, ETag-conditionally (CDD-096 s.9.4).
 
-lifecycle_table() {
+lifecycle_table() {  # lifecycle_table <env> <rowkey>
   lifecycle_require_env "$1" || return 1
-  echo "noetvalifecycle$1"
+  case "${2:-}" in
+    state) echo "noetvalifecycle$1" ;;
+    ownership) echo "noetvaownership$1" ;;
+    *) echo "lifecycle_table: unknown row key '${2:-}'" >&2; return 1 ;;
+  esac
 }
 
 # Reads one row. Prints the entity JSON (with Azure's `etag`), or `{}` when the
@@ -73,7 +82,7 @@ lifecycle_table() {
 # "absent" signal accepted, and TableNotFound is explicitly not.
 lifecycle_row_read() {
   local env="$1" rowkey="$2" table out err rc
-  table=$(lifecycle_table "$env") || return 1
+  table=$(lifecycle_table "$env" "$rowkey") || return 1
   err=$(mktemp)
   rc=0
   out=$(az storage entity show --account-name "$NOETVA_LIFECYCLE_STORAGE_ACCOUNT" --table-name "$table" \
@@ -96,7 +105,7 @@ _lifecycle_entity_args() {
 # az CLI 2.84 and is refused here (L-19). 412/409 = abort, never retry.
 lifecycle_row_write() {
   local env="$1" rowkey="$2" entity="$3" etag="$4" table
-  table=$(lifecycle_table "$env") || return 1
+  table=$(lifecycle_table "$env" "$rowkey") || return 1
   local -a kv=() ; local line
   while IFS= read -r line; do [ -n "$line" ] && kv+=("$line"); done < <(_lifecycle_entity_args "$entity")
   if [ "$etag" = "INSERT" ]; then
@@ -442,6 +451,7 @@ _verify_job_start_wait() {  # <rg> <job> <job-resource-id>
 # an active ownership (the start is a mutation under that ownership).
 verify_job_run() {
   local env="$1" rg="$2" job job_json job_id execution_json evidence_file name corr since activity tries=0
+  _require_digest_pinned_verify_image || return 1
   job=$(verify_job_name "$env")
   job_json=$(_verify_job_json "$rg" "$job") || { echo "::error::cannot read the verify job definition" >&2; return 1; }
   lc_cli verify-contract --job-json "$job_json" --expected-contract-sha256 "$NOETVA_VERIFY_CONTRACT_SHA256" >/dev/null \
@@ -472,6 +482,13 @@ verify_job_run() {
   done
 }
 
+# CDD-096 s.8: trust is only ever established with a digest-pinned verify image.
+_require_digest_pinned_verify_image() {
+  [[ "${NOETVA_VERIFY_IMAGE:-}" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] && return 0
+  echo "::error::NOETVA_VERIFY_IMAGE must be digest-pinned (<registry>/<repo>@sha256:<64 hex>); refusing" >&2
+  return 1
+}
+
 # ---- F9: persisted Start verification --------------------------------------------
 
 # Records THIS operation's verification in one ETag-conditional write: PASS
@@ -480,6 +497,7 @@ verify_job_run() {
 # only on PASS.
 lifecycle_record_start_verification() {  # <env> <evidence-json>
   local env="$1" evidence="$2" row ownrow result
+  _require_digest_pinned_verify_image || return 1
   row=$(lifecycle_row_read "$env" state) || return 1
   ownrow=$(lifecycle_row_read "$env" ownership) || return 1
   if ! result=$(lc_cli record-start-verification --environment "$env" --current-row-json "$row" --ownership-row-json "$ownrow" \
@@ -549,6 +567,12 @@ print(json.dumps({"nt": sum(1 for s in by.values() if not s & {"Succeeded","Fail
     echo "::error::outcome of $kind on $target remains UNKNOWN: $(lc_json "$result" "d.get('error')")" >&2
     return 1
   fi
+  # CDD-096 s.9.3: the PROTECTED reconciliation record (state table, written by
+  # id-lifecycle only) precedes the ownership clear. If the clear then fails,
+  # the intent stays unresolved and a rerun re-records the same verdict.
+  lifecycle_metadata "$env" --reconciliation-json "$(jq -cn --arg k "$kind" --arg t "$target" \
+      --arg m "$(lc_json "$own" "d.get('pendingMutationId') or ''")" --arg v "$(lc_json "$result" "d['verdict']")" \
+      --arg d "$(lc_json "$result" "d['detail']")" '{kind:$k, target:$t, mutationId:$m, verdict:$v, detail:$d}')" >/dev/null || return 1
   lifecycle_row_write "$env" ownership "$(echo "$result" | jq -c .entity)" "$(lc_json "$own" "d['etag']")" || return 1
   echo "::notice::$kind on $target reconciled: $(lc_json "$result" "d['verdict']") ($(lc_json "$result" "d['detail']")). Nothing was re-issued."
   ownership_acquire "$env" RECONCILE_MUTATION || return 1
@@ -650,6 +674,7 @@ lifecycle_stop_database() {  # <env> <rg> [verify-evidence-file, CHECKPOINT mode
   local -a stopped_at=() fingerprint=()
   mode=$(lifecycle_stop_mode "$env") || return 1
   if [ "$mode" = "CHECKPOINT" ]; then
+    _require_digest_pinned_verify_image || return 1
     [ -s "$evidence" ] || { echo "::error::a verified data chain requires its Stop checkpoint evidence" >&2; return 1; }
     fingerprint=(--fingerprint-evidence-json "$(cat "$evidence")" --verify-image "$NOETVA_VERIFY_IMAGE")
   fi
