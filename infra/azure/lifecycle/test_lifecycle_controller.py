@@ -1,394 +1,272 @@
-"""LOCAL / MOCKED CONTROL-LOGIC TESTS ONLY (Noetva I-R2 Section 39).
-
-Every test here exercises lifecycle_controller.py directly, in-process, with
-no network access and no Azure SDK. None of these prove Azure runtime
-behavior — they prove the state-machine/lock/TTL/precondition *logic* is
-correct. Azure runtime verification remains NOT_RUN / AZURE_RUNTIME_REQUIRED
-until a real subscription exists (see the final report's AT/BC sections).
-"""
+"""LOCAL control-logic tests for lifecycle_controller.py (CDD-095 V0).
+In-process only: no Azure, no network. They prove decision logic, never
+Azure runtime behaviour (V4)."""
 
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from lifecycle_controller import (
-    DemoReadinessResult,
+    LIFECYCLE_MANAGED_ENVIRONMENTS,
+    AdoptionEvidence,
+    FingerprintVerdict,
     LifecycleRow,
     LifecycleState,
     LockConflict,
+    MonitorVerdict,
+    ReadyEvidence,
     StopPreconditions,
+    SweepAction,
     TransitionRefused,
+    _ALLOWED_TRANSITIONS,
     apply_transition,
+    baseline_allowed,
     can_extend,
-    classify_unexpected_postgres_state,
+    classify_postgres,
+    compare_fingerprints,
     compute_db_auto_restart_risk_at,
     compute_hold_until,
     compute_ttl_expiry,
-    evaluate_demo_ready,
+    deployment_in_progress,
+    evaluate_adoption,
+    evaluate_ready,
     evaluate_stop_preconditions,
     extend_ttl,
     is_hold_active,
-    is_ttl_expired,
-    should_suppress_availability_alerts,
+    migration_job_running,
+    parse_timestamp,
+    sweep_decision,
+    validate_hold_until,
     validate_transition,
-    LIFECYCLE_MANAGED_ENVIRONMENTS,
 )
 
-NOW = datetime(2026, 9, 8, 12, 0, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+S = LifecycleState
 
 
-def make_row(state: LifecycleState, **overrides) -> LifecycleRow:
-    base = dict(environment="demo", state=state, etag="etag-1")
-    base.update(overrides)
+def row(state: LifecycleState, **kw) -> LifecycleRow:
+    base = dict(environment="dev", state=state, etag='W/"1"')
+    base.update(kw)
     return LifecycleRow(**base)
 
 
-# ---- production structurally excluded --------------------------------
-def test_no_production_in_allowed_environments():
-    assert "prod" not in LIFECYCLE_MANAGED_ENVIRONMENTS
-    assert "production" not in LIFECYCLE_MANAGED_ENVIRONMENTS
-    assert LIFECYCLE_MANAGED_ENVIRONMENTS == {"dev", "staging", "demo"}
+# ---- authority (H-10) ------------------------------------------------------
+
+def test_only_dev_and_demo_are_lifecycle_managed():
+    assert LIFECYCLE_MANAGED_ENVIRONMENTS == {"dev", "demo"}
 
 
-# ---- successful start state transitions -------------------------------
-def test_successful_start_state_transitions():
-    row = make_row(LifecycleState.DORMANT)
-    for target in (
-        LifecycleState.START_REQUESTED,
-        LifecycleState.STARTING_DATABASE,
-        LifecycleState.STARTING_APPLICATION,
-        LifecycleState.VERIFYING,
-        LifecycleState.READY,
-    ):
-        row = apply_transition(row, target, expected_etag=row.etag, new_etag=f"etag-{target}", actor="ci", now=NOW)
-        assert row.state == target
+@pytest.mark.parametrize("env", ["prod", "production", "staging", ""])
+def test_transitions_refused_outside_authority(env):
+    with pytest.raises(TransitionRefused):
+        apply_transition(row(S.DORMANT, environment=env), S.START_REQUESTED, expected_etag='W/"1"', new_etag="x", actor="a", now=NOW)
 
 
-# ---- DB-start failure --------------------------------------------------
-def test_db_start_failure_transitions_to_failed_start():
-    row = make_row(LifecycleState.STARTING_DATABASE)
-    row = apply_transition(row, LifecycleState.FAILED_START, expected_etag=row.etag, new_etag="e2", actor="ci", now=NOW, error="db did not become Ready")
-    assert row.state == LifecycleState.FAILED_START
-    assert row.last_error == "db did not become Ready"
+# ---- state graph -------------------------------------------------------------
+
+START_PATH = [S.START_REQUESTED, S.STARTING_DATABASE, S.STARTING_VERIFYING_DATA, S.STARTING_APPLICATION,
+              S.VERIFYING, S.START_AWAITING_AUTH_ATTESTATION, S.READY]
+STOP_PATH = [S.DRAIN_REQUESTED, S.STOPPING_APPLICATION, S.STOPPING_VERIFYING_DATA, S.STOPPING_DATABASE, S.DORMANT]
 
 
-# ---- DB readiness timeout is just a FAILED_START with a reason --------
-def test_db_readiness_timeout_is_failed_start():
-    row = make_row(LifecycleState.STARTING_DATABASE)
-    row = apply_transition(row, LifecycleState.FAILED_START, expected_etag=row.etag, new_etag="e2", actor="ci", now=NOW, error="timed out waiting for Ready")
-    assert row.state == LifecycleState.FAILED_START
+def walk(start: LifecycleRow, path):
+    r = start
+    for i, target in enumerate(path):
+        r = apply_transition(r, target, expected_etag=r.etag, new_etag=f'W/"{i + 2}"', actor="ci", now=NOW)
+        assert r.state == target
+    return r
 
 
-# ---- migration-head mismatch / canonical-data missing -> FAILED_START --
-def test_migration_head_mismatch_is_failed_start():
-    result = DemoReadinessResult(
-        frontend_reachable=True, backend_healthy=True, db_reachable=True,
-        migration_head_correct=False,
-        authenticated_request_succeeds=None, demo_tenant_exists=None, golden_thread_finding_exists=None,
-    )
-    assert evaluate_demo_ready(result) == "FAILED_START"
+def test_start_path_requires_data_verification_and_attestation():
+    assert walk(row(S.DORMANT), START_PATH).state == S.READY
+    with pytest.raises(TransitionRefused):
+        validate_transition(S.VERIFYING, S.READY)
+    with pytest.raises(TransitionRefused):
+        validate_transition(S.STARTING_DATABASE, S.STARTING_APPLICATION)
 
 
-# ---- demo-data missing -> DEMO_DATA_NOT_READY, never auto-repaired ----
-def test_demo_data_missing_is_not_ready_not_repaired():
-    result = DemoReadinessResult(
-        frontend_reachable=True, backend_healthy=True, db_reachable=True, migration_head_correct=True,
-        authenticated_request_succeeds=True, demo_tenant_exists=False, golden_thread_finding_exists=True,
-    )
-    assert evaluate_demo_ready(result) == "DEMO_DATA_NOT_READY"
+def test_stop_path_requires_data_verification_before_database_stop():
+    walk(row(S.READY), STOP_PATH)
+    with pytest.raises(TransitionRefused):
+        validate_transition(S.STOPPING_APPLICATION, S.STOPPING_DATABASE)
 
 
-# ---- backend-start / frontend-start failure ---------------------------
-def test_backend_not_healthy_is_failed_start():
-    result = DemoReadinessResult(
-        frontend_reachable=True, backend_healthy=False, db_reachable=True, migration_head_correct=True,
-        authenticated_request_succeeds=None, demo_tenant_exists=None, golden_thread_finding_exists=None,
-    )
-    assert evaluate_demo_ready(result) == "FAILED_START"
+def test_baseline_path():
+    walk(row(S.DORMANT), [S.BASELINE_REQUESTED, S.BASELINE_VERIFYING_DATA, S.DORMANT])
+    assert baseline_allowed(row(S.DORMANT))
+    assert not baseline_allowed(row(S.DORMANT, content_fingerprint="ab"))
+    assert not baseline_allowed(row(S.READY))
 
 
-def test_frontend_unreachable_is_failed_start():
-    result = DemoReadinessResult(
-        frontend_reachable=False, backend_healthy=True, db_reachable=True, migration_head_correct=True,
-        authenticated_request_succeeds=None, demo_tenant_exists=None, golden_thread_finding_exists=None,
-    )
-    assert evaluate_demo_ready(result) == "FAILED_START"
+def test_every_state_has_an_entry_and_failed_states_never_self_heal():
+    assert set(_ALLOWED_TRANSITIONS) == set(S)
+    assert S.DORMANT not in _ALLOWED_TRANSITIONS[S.FAILED_START]
+    assert _ALLOWED_TRANSITIONS[S.FAILED_STOP] == {S.DRAIN_REQUESTED}
 
 
-# ---- auth runtime-required behavior, never faked -----------------------
-def test_auth_unknown_is_azure_runtime_required_not_faked_success():
-    result = DemoReadinessResult(
-        frontend_reachable=True, backend_healthy=True, db_reachable=True, migration_head_correct=True,
-        authenticated_request_succeeds=None, demo_tenant_exists=None, golden_thread_finding_exists=None,
-    )
-    assert evaluate_demo_ready(result) == "AZURE_RUNTIME_REQUIRED"
+def test_exhaustive_illegal_transitions_refused():
+    for current in S:
+        for target in S:
+            if target in _ALLOWED_TRANSITIONS[current]:
+                validate_transition(current, target)
+            else:
+                with pytest.raises(TransitionRefused):
+                    validate_transition(current, target)
 
 
-def test_auth_fails_is_failed_start_not_ready():
-    result = DemoReadinessResult(
-        frontend_reachable=True, backend_healthy=True, db_reachable=True, migration_head_correct=True,
-        authenticated_request_succeeds=False, demo_tenant_exists=None, golden_thread_finding_exists=None,
-    )
-    assert evaluate_demo_ready(result) == "FAILED_START"
+# ---- ETag (L-19) ---------------------------------------------------------------
+
+@pytest.mark.parametrize("etag", ["", "*"])
+def test_empty_or_wildcard_etag_refused(etag):
+    with pytest.raises(LockConflict):
+        apply_transition(row(S.DORMANT, etag=etag), S.START_REQUESTED, expected_etag=etag, new_etag="x", actor="a", now=NOW)
 
 
-def test_full_success_is_ready():
-    result = DemoReadinessResult(
-        frontend_reachable=True, backend_healthy=True, db_reachable=True, migration_head_correct=True,
-        authenticated_request_succeeds=True, demo_tenant_exists=True, golden_thread_finding_exists=True,
-    )
-    assert evaluate_demo_ready(result) == "READY"
+def test_stale_etag_refused():
+    with pytest.raises(LockConflict):
+        apply_transition(row(S.DORMANT), S.START_REQUESTED, expected_etag='W/"0"', new_etag="x", actor="a", now=NOW)
 
 
-# ---- successful stop ----------------------------------------------------
-def test_successful_stop_state_transitions():
-    row = make_row(LifecycleState.READY)
-    for target in (
-        LifecycleState.DRAIN_REQUESTED,
-        LifecycleState.STOPPING_APPLICATION,
-        LifecycleState.STOPPING_DATABASE,
-        LifecycleState.DORMANT,
-    ):
-        row = apply_transition(row, target, expected_etag=row.etag, new_etag=f"etag-{target}", actor="ci", now=NOW)
-        assert row.state == target
+# ---- TTL / HOLD (L-11) -----------------------------------------------------
 
-
-# ---- migration-running stop refusal ------------------------------------
-def test_stop_refused_while_migration_running():
-    reasons = evaluate_stop_preconditions(StopPreconditions(
-        migration_job_running=True, deployment_in_progress=False, hold_active=False, unsafe_long_running_session=False,
-    ))
-    assert "migration Job is currently running" in reasons
-
-
-# ---- deployment-running stop refusal -----------------------------------
-def test_stop_refused_while_deployment_in_progress():
-    reasons = evaluate_stop_preconditions(StopPreconditions(
-        migration_job_running=False, deployment_in_progress=True, hold_active=False, unsafe_long_running_session=False,
-    ))
-    assert reasons and "deployment" in reasons[0]
-
-
-# ---- active hold stop refusal -------------------------------------------
-def test_stop_refused_while_hold_active():
-    reasons = evaluate_stop_preconditions(StopPreconditions(
-        migration_job_running=False, deployment_in_progress=False, hold_active=True, unsafe_long_running_session=False,
-    ))
-    assert any("HOLD" in r for r in reasons)
-
-
-# ---- long DB transaction stop refusal ------------------------------------
-def test_stop_refused_on_unsafe_long_running_session():
-    reasons = evaluate_stop_preconditions(StopPreconditions(
-        migration_job_running=False, deployment_in_progress=False, hold_active=False, unsafe_long_running_session=True,
-    ))
-    assert any("long-running" in r for r in reasons)
-
-
-def test_stop_allowed_when_all_clear():
-    reasons = evaluate_stop_preconditions(StopPreconditions(
-        migration_job_running=False, deployment_in_progress=False, hold_active=False, unsafe_long_running_session=False,
-    ))
-    assert reasons == []
-
-
-# ---- Postgres stop failure / revision deactivate failure -> FAILED_STOP
-def test_postgres_stop_failure_is_failed_stop_not_dormant():
-    row = make_row(LifecycleState.STOPPING_DATABASE)
-    row = apply_transition(row, LifecycleState.FAILED_STOP, expected_etag=row.etag, new_etag="e2", actor="ci", now=NOW, error="postgres stop timed out")
-    assert row.state == LifecycleState.FAILED_STOP
-    assert row.state != LifecycleState.DORMANT
-
-
-def test_revision_deactivate_failure_is_failed_stop():
-    row = make_row(LifecycleState.DRAIN_REQUESTED)
-    row = apply_transition(row, LifecycleState.FAILED_STOP, expected_etag=row.etag, new_etag="e2", actor="ci", now=NOW, error="backend revision failed to deactivate")
-    assert row.state == LifecycleState.FAILED_STOP
-
-
-# ---- FAILED_STOP is a real, distinct, reachable state -------------------
-def test_failed_stop_exists_and_is_reachable():
-    assert LifecycleState.FAILED_STOP in list(LifecycleState)
-    validate_transition(LifecycleState.STOPPING_DATABASE, LifecycleState.FAILED_STOP)  # does not raise
-
-
-# ---- TTL expiry / not expired / extension -------------------------------
-def test_ttl_expiry_computation_and_bounds():
+def test_ttl_and_extend_bounds():
     assert compute_ttl_expiry(NOW, 4) == NOW + timedelta(hours=4)
+    for bad in (0, 13):
+        with pytest.raises(ValueError):
+            compute_ttl_expiry(NOW, bad)
+    assert extend_ttl(NOW + timedelta(hours=1), 2, NOW) == NOW + timedelta(hours=3)
+    assert extend_ttl(NOW - timedelta(hours=1), 2, NOW) == NOW + timedelta(hours=2)
     with pytest.raises(ValueError):
-        compute_ttl_expiry(NOW, 0)
+        extend_ttl(None, 0, NOW)
+    assert can_extend(row(S.READY)) and not can_extend(row(S.DORMANT))
+
+
+@pytest.mark.parametrize("value", ["not-a-date", "2026-12-10T10:00:00", "", "tomorrow"])
+def test_hold_parse_is_strict(value):
     with pytest.raises(ValueError):
-        compute_ttl_expiry(NOW, 13)
+        parse_timestamp(value)
 
 
-def test_ttl_is_expired():
-    row = make_row(LifecycleState.READY, ttl_expires_at=NOW - timedelta(minutes=1))
-    assert is_ttl_expired(row, NOW) is True
-
-
-def test_ttl_not_expired():
-    row = make_row(LifecycleState.READY, ttl_expires_at=NOW + timedelta(hours=1))
-    assert is_ttl_expired(row, NOW) is False
-
-
-def test_ttl_extension_only_from_ready_or_in_use():
-    assert can_extend(make_row(LifecycleState.READY)) is True
-    assert can_extend(make_row(LifecycleState.IN_USE)) is True
-    for blocked in (
-        LifecycleState.DORMANT, LifecycleState.FAILED_START, LifecycleState.FAILED_STOP,
-        LifecycleState.STOPPING_APPLICATION, LifecycleState.STOPPING_DATABASE,
-        LifecycleState.STARTING_DATABASE, LifecycleState.STARTING_APPLICATION,
-    ):
-        assert can_extend(make_row(blocked)) is False
-
-
-# ---- hold expiry / no permanent hold ------------------------------------
-def test_hold_expiry():
-    row = make_row(LifecycleState.READY, hold_until=NOW - timedelta(minutes=1))
-    assert is_hold_active(row, NOW) is False
-    row2 = make_row(LifecycleState.READY, hold_until=NOW + timedelta(hours=2))
-    assert is_hold_active(row2, NOW) is True
-
-
-def test_no_permanent_hold_is_representable():
+def test_hold_bounds_and_activity():
+    validate_hold_until(NOW + timedelta(days=1), NOW)
+    for bad in (NOW, NOW - timedelta(seconds=1), NOW + timedelta(days=31)):
+        with pytest.raises(ValueError):
+            validate_hold_until(bad, NOW)
+    assert is_hold_active(row(S.READY, hold_until=NOW + timedelta(hours=1)), NOW)
+    assert parse_timestamp("2026-12-10T10:00:00Z").tzinfo is not None
     with pytest.raises(ValueError):
         compute_hold_until(NOW, 0)
-    with pytest.raises(ValueError):
-        compute_hold_until(NOW, -1)
-    # A very large but still finite value is accepted -- there is simply no
-    # way to express "forever" through this function's contract.
-    assert compute_hold_until(NOW, 24) == NOW + timedelta(hours=24)
 
 
-# ---- ETag conflict -------------------------------------------------------
-def test_etag_conflict_raises_lock_conflict():
-    row = make_row(LifecycleState.DORMANT, etag="etag-A")
-    with pytest.raises(LockConflict):
-        apply_transition(row, LifecycleState.START_REQUESTED, expected_etag="etag-STALE", new_etag="etag-B", actor="ci", now=NOW)
+# ---- external facts fail closed (L-08, L-09) ---------------------------------------
+
+def test_migration_running_is_order_independent_and_fail_closed():
+    assert migration_job_running(None)
+    assert migration_job_running([{"status": "Succeeded"}, {"status": "Running"}])
+    assert migration_job_running([{"status": None}])
+    assert migration_job_running([{"status": "SomethingNew"}])
+    assert not migration_job_running([{"status": "Succeeded"}, {"status": "Failed"}])
+    assert not migration_job_running([])
 
 
-def test_invalid_transition_refused():
-    row = make_row(LifecycleState.DORMANT)
-    with pytest.raises(TransitionRefused):
-        apply_transition(row, LifecycleState.READY, expected_etag=row.etag, new_etag="e2", actor="ci", now=NOW)
+def test_deployment_in_progress_matches_exact_environment_token_and_fails_closed():
+    assert deployment_in_progress(None, "dev")
+    assert deployment_in_progress([{"displayTitle": "Azure Deploy dev abc", "status": "queued"}], "dev")
+    assert not deployment_in_progress([{"displayTitle": "Azure Deploy demo abc", "status": "in_progress"}], "dev")
+    assert not deployment_in_progress([{"displayTitle": "Azure Deploy devx abc", "status": "in_progress"}], "dev")
+    assert not deployment_in_progress([{"displayTitle": "Azure Deploy dev abc", "status": "completed"}], "dev")
 
 
-# ---- restart monitor: legitimate-active case (do nothing) ---------------
-def test_restart_monitor_legitimate_active_case_is_ok():
-    result = classify_unexpected_postgres_state(
-        lifecycle_state=LifecycleState.READY, postgres_reports_ready=True, now=NOW,
-        stopped_at=None, maintenance_window_recheck_passed=None,
-    )
-    assert result == "OK"
+def test_stop_preconditions_refuse_unknown_facts():
+    assert evaluate_stop_preconditions(StopPreconditions(False, False, False)) == []
+    assert len(evaluate_stop_preconditions(StopPreconditions(None, None, None))) == 3
+    assert evaluate_stop_preconditions(StopPreconditions(True, False, False))
 
 
-# ---- restart monitor: DORMANT + running (first sighting) ----------------
-def test_restart_monitor_dormant_and_running_first_sighting_is_suspected_not_alarmed():
-    result = classify_unexpected_postgres_state(
-        lifecycle_state=LifecycleState.DORMANT, postgres_reports_ready=True, now=NOW,
-        stopped_at=NOW - timedelta(days=8), maintenance_window_recheck_passed=None,
-    )
-    assert result == "TRANSIENT_MAINTENANCE_SUSPECTED"
+# ---- READY contract (L-12) ----------------------------------------------------------
+
+def test_ready_requires_every_observation():
+    assert evaluate_ready(ReadyEvidence(True, True, True, True, True, True, True)) == []
+    for i in range(7):
+        for bad in (None, False):
+            values = [True] * 7
+            values[i] = bad
+            assert evaluate_ready(ReadyEvidence(*values))
 
 
-# ---- restart monitor: transient maintenance case (self-resolves) --------
-def test_restart_monitor_maintenance_transient_case_resolves_to_ok():
-    result = classify_unexpected_postgres_state(
-        lifecycle_state=LifecycleState.DORMANT, postgres_reports_ready=True, now=NOW,
-        stopped_at=NOW - timedelta(days=2), maintenance_window_recheck_passed=True,
-    )
-    assert result == "OK"
+# ---- fingerprint comparison (F-02) ------------------------------------------------
+
+BASE_FP = {"contentFingerprint": "c1", "schemaFingerprint": "s1", "specVersion": "v1", "serverVersionNum": "170004", "verifyImage": "img@sha256:aa"}
 
 
-# ---- restart monitor: sustained DORMANT+Ready is a genuine anomaly ------
-def test_restart_monitor_sustained_dormant_running_is_unexpected_restart():
-    result = classify_unexpected_postgres_state(
-        lifecycle_state=LifecycleState.DORMANT, postgres_reports_ready=True, now=NOW,
-        stopped_at=NOW - timedelta(days=8), maintenance_window_recheck_passed=False,
-    )
-    assert result == "UNEXPECTED_RESTART"
+def test_fingerprint_exact_match_passes_and_minor_version_change_is_recorded_only():
+    assert compare_fingerprints(BASE_FP, dict(BASE_FP)) is FingerprintVerdict.PASS
+    assert compare_fingerprints(BASE_FP, dict(BASE_FP, serverVersionNum="170006")) is FingerprintVerdict.PASS
 
 
-def test_extend_ttl_adds_to_existing_future_expiry():
-    current = NOW + timedelta(hours=1)  # e.g. 15:00 when now is 14:00
-    result = extend_ttl(current, 2, NOW)
-    assert result == current + timedelta(hours=2)  # 17:00, not now+2h
+def test_content_or_schema_change_is_a_mismatch_even_with_version_change():
+    assert compare_fingerprints(BASE_FP, dict(BASE_FP, contentFingerprint="c2")) is FingerprintVerdict.MISMATCH
+    assert compare_fingerprints(BASE_FP, dict(BASE_FP, schemaFingerprint="s2")) is FingerprintVerdict.MISMATCH
+    assert compare_fingerprints(BASE_FP, dict(BASE_FP, contentFingerprint="c2", serverVersionNum="170006")) is FingerprintVerdict.MISMATCH
+    assert compare_fingerprints(BASE_FP, dict(BASE_FP, contentFingerprint=None)) is FingerprintVerdict.MISMATCH
 
 
-def test_extend_ttl_falls_back_to_now_if_expiry_already_past():
-    stale = NOW - timedelta(hours=5)
-    result = extend_ttl(stale, 2, NOW)
-    assert result == NOW + timedelta(hours=2)
+def test_major_version_spec_or_image_change_requires_governed_reconciliation():
+    for change in ({"serverVersionNum": "180001"}, {"specVersion": "v2"}, {"verifyImage": "img@sha256:bb"}):
+        assert compare_fingerprints(BASE_FP, dict(BASE_FP, **change)) is FingerprintVerdict.RECONCILIATION_REQUIRED
+    assert compare_fingerprints(None, BASE_FP) is FingerprintVerdict.NO_BASELINE
 
 
-def test_extend_ttl_rejects_non_positive_duration():
-    with pytest.raises(ValueError):
-        extend_ttl(NOW + timedelta(hours=1), 0, NOW)
+# ---- adoption (A-05) --------------------------------------------------------------------
 
-
-# ---- alert-suppression semantics (Noetva G-R3 Section 16) -- ALL LOCAL / STATIC / MOCKED,
-# no real Azure Monitor call is made or claimed by any of these. ----------
-
-def test_dormant_suppresses_availability_alerts():
-    assert should_suppress_availability_alerts(LifecycleState.DORMANT) is True
-
-
-def test_ready_enables_availability_alerts():
-    assert should_suppress_availability_alerts(LifecycleState.READY) is False
-
-
-def test_in_use_enables_availability_alerts():
-    assert should_suppress_availability_alerts(LifecycleState.IN_USE) is False
-
-
-def test_failed_start_enables_availability_alerts():
-    assert should_suppress_availability_alerts(LifecycleState.FAILED_START) is False
-
-
-def test_failed_stop_enables_availability_alerts():
-    assert should_suppress_availability_alerts(LifecycleState.FAILED_STOP) is False
-
-
-def test_unknown_state_enables_availability_alerts_fail_safe():
-    # None represents "the row could not be read at all" -- Section 13's
-    # explicit fail-safe: missing/corrupt/unreadable/lock-conflicted state
-    # must never default to suppression.
-    assert should_suppress_availability_alerts(None) is False
-
-
-def test_starting_states_remain_suppressed_as_bounded_grace():
-    for state in (
-        LifecycleState.START_REQUESTED,
-        LifecycleState.STARTING_DATABASE,
-        LifecycleState.STARTING_APPLICATION,
-        LifecycleState.VERIFYING,
+def test_adoption_requires_complete_evidence():
+    assert evaluate_adoption(AdoptionEvidence(True, "Stopped", "Stopped", "Stopped", 0, True)) == []
+    for bad in (
+        AdoptionEvidence(None, "Stopped", "Stopped", "Stopped", 0, True),
+        AdoptionEvidence(False, "Stopped", "Stopped", "Stopped", 0, True),
+        AdoptionEvidence(True, None, "Stopped", "Stopped", 0, True),
+        AdoptionEvidence(True, "Ready", "Stopped", "Stopped", 0, True),
+        AdoptionEvidence(True, "Stopped", "Running", "Stopped", 0, True),
+        AdoptionEvidence(True, "Stopped", "Stopped", None, 0, True),
+        AdoptionEvidence(True, "Stopped", "Stopped", "Stopped", None, True),
+        AdoptionEvidence(True, "Stopped", "Stopped", "Stopped", 1, True),
+        AdoptionEvidence(True, "Stopped", "Stopped", "Stopped", 0, None),
     ):
-        assert should_suppress_availability_alerts(state) is True
+        assert evaluate_adoption(bad), bad
 
 
-def test_stopping_states_remain_suppressed():
-    for state in (
-        LifecycleState.DRAIN_REQUESTED,
-        LifecycleState.STOPPING_APPLICATION,
-        LifecycleState.STOPPING_DATABASE,
-    ):
-        assert should_suppress_availability_alerts(state) is True
+# ---- sweep (L-14) ------------------------------------------------------------------------
+
+def test_sweep_decisions():
+    expired, future = NOW - timedelta(minutes=1), NOW + timedelta(hours=1)
+    assert sweep_decision(None, now=NOW, deployment_running=False) is SweepAction.ALERT_UNINITIALIZED
+    assert sweep_decision(row(S.FAILED_START), now=NOW, deployment_running=False) is SweepAction.ALERT_FAILED_STATE
+    assert sweep_decision(row(S.DORMANT), now=NOW, deployment_running=False) is SweepAction.NONE
+    assert sweep_decision(row(S.READY, ttl_expires_at=expired), now=NOW, deployment_running=False) is SweepAction.STOP
+    assert sweep_decision(row(S.READY, ttl_expires_at=future), now=NOW, deployment_running=False) is SweepAction.NONE
+    assert sweep_decision(row(S.READY), now=NOW, deployment_running=False) is SweepAction.STOP
+    assert sweep_decision(row(S.READY, ttl_expires_at=expired, hold_until=future), now=NOW, deployment_running=False) is SweepAction.NONE
+    assert sweep_decision(row(S.READY, ttl_expires_at=expired), now=NOW, deployment_running=None) is SweepAction.NONE
 
 
-def test_start_sequence_ends_with_alerts_restored():
-    # The frozen start sequence's final transition is ...VERIFYING->READY;
-    # confirm the suppression decision actually flips at that exact edge.
-    assert should_suppress_availability_alerts(LifecycleState.VERIFYING) is True
-    assert should_suppress_availability_alerts(LifecycleState.READY) is False
+# ---- restart monitor (L-15) --------------------------------------------------------------
+
+def test_monitor_first_sighting_restop_near_risk_window():
+    stopped = NOW - timedelta(days=6, hours=13)
+    r = row(S.DORMANT, db_auto_restart_risk_at=compute_db_auto_restart_risk_at(stopped))
+    assert classify_postgres(r, "Ready", NOW) is MonitorVerdict.RESTOP
 
 
-def test_stop_failure_restores_alerting_not_suppression():
-    # A failed stop must not be left silently suppressed just because the
-    # stop sequence had suppression active up to that point.
-    assert should_suppress_availability_alerts(LifecycleState.STOPPING_DATABASE) is True
-    assert should_suppress_availability_alerts(LifecycleState.FAILED_STOP) is False
+def test_monitor_early_sighting_requires_second_observation():
+    r = row(S.DORMANT, db_auto_restart_risk_at=NOW + timedelta(days=3))
+    assert classify_postgres(r, "Ready", NOW) is MonitorVerdict.SUSPECTED
+    r2 = row(S.DORMANT, db_auto_restart_risk_at=NOW + timedelta(days=3), pg_monitor_state="TRANSIENT_MAINTENANCE_SUSPECTED")
+    assert classify_postgres(r2, "Ready", NOW) is MonitorVerdict.RESTOP
 
 
-def test_db_auto_restart_risk_is_seven_days_out():
-    stopped_at = NOW
-    assert compute_db_auto_restart_risk_at(stopped_at) == stopped_at + timedelta(days=7)
+def test_monitor_failed_states_unknown_state_and_ok_paths():
+    assert classify_postgres(row(S.FAILED_START), "Ready", NOW) is MonitorVerdict.RESTOP
+    assert classify_postgres(row(S.DORMANT), None, NOW) is MonitorVerdict.UNKNOWN
+    assert classify_postgres(row(S.DORMANT), "Stopped", NOW) is MonitorVerdict.OK
+    assert classify_postgres(row(S.READY), "Ready", NOW) is MonitorVerdict.OK
+    assert classify_postgres(row(S.DORMANT, db_auto_restart_risk_at=None), "Ready", NOW) is MonitorVerdict.RESTOP

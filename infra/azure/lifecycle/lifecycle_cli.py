@@ -1,52 +1,52 @@
-"""Thin CLI wrapper around lifecycle_controller.py so GitHub Actions
-workflow YAML (bash) can invoke the pure decision logic without embedding
-Python state-machine code inline in every workflow file. Every subcommand
-prints one JSON object to stdout and exits 0 on success; exits 1 with a
-JSON `{"error": ...}` object on any refusal (TransitionRefused,
-LockConflict, ValueError) -- the calling workflow step checks the exit
-code, never re-derives the decision itself.
+"""CLI bridge from az_lifecycle_ops.sh (bash) to the pure decision modules
+lifecycle_controller.py and ownership.py (CDD-095 AZCO-I1).
 
-Noetva R4-I: adds `apply-transition` and `persist-metadata`, the two
-subcommands that expose lifecycle_controller.py's `apply_transition()` --
-previously defined but never reachable from any workflow (R4-DRG's D1
-root cause) -- and a general non-transition metadata-merge path (TTL
-extension, HOLD expiry, restart-monitor classification memory), so a
-shell caller can obtain a complete, persistable next-row value without
-lifecycle_controller.py itself ever performing I/O. `lifecycle_controller.
-py` is NOT modified by this change; every field this file merges in
-beyond what `apply_transition()` returns (ttlExpiresAt, dbAutoRestartRiskAt,
-holdUntil, lastError) is plain dataclass field replacement in THIS file,
-not new state-machine semantics.
+Every subcommand prints exactly ONE JSON object on stdout. Exit 0 = the
+decision allows the action; exit 1 = refusal, with {"error": ...}. The shell
+never re-derives a decision. All emitted values are PUBLIC-SAFE (state names,
+timestamps, operation IDs, fencing tokens, hashes); nothing secret is read.
+
+An absent lifecycle state row (`{}`) is UNINITIALIZED: every command except
+`adopt-dormant` refuses it (CDD-095 A-05, L-20).
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
-import sys
-from dataclasses import replace
+from dataclasses import fields, replace
 from datetime import datetime, timezone
 
+import ownership as own
 from lifecycle_controller import (
-    DemoReadinessResult,
+    AdoptionEvidence,
+    FingerprintVerdict,
     LifecycleRow,
     LifecycleState,
     LockConflict,
+    ReadyEvidence,
     StopPreconditions,
-    TTL_MAX_HOURS,
-    TTL_MIN_HOURS,
     TransitionRefused,
+    Uninitialized,
     apply_transition,
+    baseline_allowed,
     can_extend,
-    classify_unexpected_postgres_state,
+    classify_postgres,
+    compare_fingerprints,
     compute_db_auto_restart_risk_at,
-    compute_hold_until,
     compute_ttl_expiry,
-    evaluate_demo_ready,
+    deployment_in_progress,
+    evaluate_adoption,
+    evaluate_ready,
     evaluate_stop_preconditions,
     extend_ttl,
-    should_suppress_availability_alerts,
-    validate_transition,
+    is_hold_active,
+    migration_job_running,
+    parse_timestamp,
+    sweep_decision,
+    validate_environment,
+    validate_hold_until,
 )
 
 
@@ -54,289 +54,406 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _parse_dt(value: str | None) -> datetime | None:
-    return datetime.fromisoformat(value) if value else None
-
-
 def _iso(value: datetime | None) -> str | None:
-    return value.isoformat() if value is not None else None
+    return value.isoformat() if value else None
 
 
-# ---- shared row <-> entity-JSON translation ------------------------------
-# The exact field set is lifecycle_controller.py's own documented schema
-# (its module docstring) -- no second schema is invented here. `etag` is
-# deliberately excluded from the emitted entity: it is an HTTP-level Azure
-# Table Storage concept (`--if-match`), never a stored user-data property
-# (Noetva R4-DRG Section AL).
-
-def _row_from_dict(environment: str, data: dict) -> tuple[LifecycleRow, bool]:
-    """Returns (row, is_new_row). `is_new_row` is True exactly when the
-    caller's `lifecycle_table_read` found no existing entity (Noetva
-    R4-DRG Section O: the first-ever Start for an environment IS the
-    bootstrap -- there is no separate initialization step). A missing row
-    is represented, by the same convention used everywhere else in this
-    codebase, as an empty dict; a genuinely-read row always carries the
-    `etag` Azure returned."""
-    is_new = "etag" not in data
-    return (
-        LifecycleRow(
-            environment=environment,
-            state=LifecycleState(data.get("state", "DORMANT")),
-            etag=data.get("etag", ""),
-            ttl_expires_at=_parse_dt(data.get("ttlExpiresAt")),
-            hold_until=_parse_dt(data.get("holdUntil")),
-            last_actor=data.get("lastActor"),
-            last_transition_at=_parse_dt(data.get("lastTransitionAt")),
-            lock_owner=data.get("lockOwner"),
-            lock_token=data.get("lockToken"),
-            db_auto_restart_risk_at=_parse_dt(data.get("dbAutoRestartRiskAt")),
-            last_workflow_run_id=data.get("lastWorkflowRunId"),
-            last_error=data.get("lastError"),
-        ),
-        is_new,
-    )
+def _camel(name: str) -> str:
+    head, *rest = name.split("_")
+    return head + "".join(p.capitalize() for p in rest)
 
 
-def _row_to_entity(row: LifecycleRow) -> dict:
+_DATETIME_FIELDS = {f.name for f in fields(LifecycleRow) if "datetime" in str(f.type)}
+_ENTITY_FIELDS = [f.name for f in fields(LifecycleRow) if f.name not in ("etag",)]
+
+
+def row_from_entity(environment: str, data: dict) -> LifecycleRow:
+    """L-20: `{}` means the row is absent -> Uninitialized, never DORMANT."""
+    if not data:
+        raise Uninitialized(f"no lifecycle row exists for {environment}: run reconcile/adopt-dormant")
+    if not data.get("etag"):
+        raise LockConflict("lifecycle row was read without an ETag; refusing to proceed")
+    kwargs: dict = {"environment": environment, "state": LifecycleState(data["state"]), "etag": data["etag"]}
+    for name in _ENTITY_FIELDS:
+        if name in ("environment", "state"):
+            continue
+        raw = data.get(_camel(name))
+        if raw in (None, ""):
+            continue
+        kwargs[name] = parse_timestamp(raw) if name in _DATETIME_FIELDS else raw
+    row = LifecycleRow(**kwargs)
+    validate_environment(row.environment)
+    return row
+
+
+def row_to_entity(row: LifecycleRow) -> dict:
+    out = {}
+    for name in _ENTITY_FIELDS:
+        value = getattr(row, name)
+        if isinstance(value, datetime):
+            value = value.isoformat()
+        elif isinstance(value, LifecycleState):
+            value = value.value
+        out[_camel(name)] = value
+    return out
+
+
+def _load(raw: str | None) -> dict:
+    return json.loads(raw) if raw else {}
+
+
+# ---- state transitions and metadata ------------------------------------------
+
+def cmd_apply_transition(a) -> dict:
+    row = row_from_entity(a.environment, _load(a.current_row_json))
+    _require_ownership(a)
+    new = apply_transition(row, LifecycleState(a.target), expected_etag=row.etag, new_etag="pending", actor=a.actor,
+                           now=_now(), workflow_run_id=a.workflow_run_id, error=a.error)
+    updates: dict = {"operation_id": a.operation_id, "last_operation_kind": a.operation_kind}
+    if a.ttl_expires_at:
+        updates["ttl_expires_at"] = parse_timestamp(a.ttl_expires_at)
+    if a.target == LifecycleState.DORMANT.value and a.pg_stopped_at:
+        stopped = parse_timestamp(a.pg_stopped_at)
+        updates.update(pg_stopped_at=stopped, db_auto_restart_risk_at=compute_db_auto_restart_risk_at(stopped),
+                       pg_monitor_state=None, pg_monitor_observed_at=None, ttl_expires_at=None)
+    if a.fingerprint_evidence_json:
+        updates.update(_fingerprint_fields(json.loads(a.fingerprint_evidence_json), a.verify_image, a.baseline_origin))
+    if a.verify_execution_name:
+        # Records that THIS operation's db-verify evidence was accepted AND its
+        # fingerprint matched; the attestation run requires both (L-12).
+        updates["verify_execution_name"] = a.verify_execution_name
+    elif a.target in (LifecycleState.START_REQUESTED.value, LifecycleState.DRAIN_REQUESTED.value):
+        updates["verify_execution_name"] = None
+    new = replace(new, **{k: v for k, v in updates.items() if v is not None or k.startswith(("pg_monitor", "ttl", "verify_execution"))})
+    return {"entity": row_to_entity(new), "etag": row.etag}
+
+
+def _require_ownership(a) -> None:
+    """State transitions require the caller's valid ownership token in the
+    same CLI call (CDD-095 section 12.2 step 6)."""
+    data = _load(a.ownership_row_json)
+    own.validate(own.from_entity(data), operation_id=a.operation_id, fencing_token=int(a.fencing_token), now=_now())
+
+
+def _fingerprint_fields(evidence: dict, verify_image: str | None, baseline_origin: str | None) -> dict:
+    if evidence.get("status") != "PASS" or not evidence.get("contentFingerprint"):
+        raise TransitionRefused("refusing to record a fingerprint from non-PASS evidence")
+    runtime = evidence.get("runtimeMetadata") or {}
+    meta = {"runtime": runtime, "verifyImage": verify_image}
     return {
-        "environment": row.environment,
-        "state": row.state.value,
-        "ttlExpiresAt": _iso(row.ttl_expires_at),
-        "holdUntil": _iso(row.hold_until),
-        "lastActor": row.last_actor,
-        "lastTransitionAt": _iso(row.last_transition_at),
-        "lockOwner": row.lock_owner,
-        "lockToken": row.lock_token,
-        "dbAutoRestartRiskAt": _iso(row.db_auto_restart_risk_at),
-        "lastWorkflowRunId": row.last_workflow_run_id,
-        "lastError": row.last_error,
+        "content_fingerprint": evidence["contentFingerprint"],
+        "schema_fingerprint": evidence.get("schemaFingerprint"),
+        "fingerprint_spec_version": evidence.get("specVersion"),
+        "fingerprint_runtime_metadata_sha256": hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest(),
+        "fingerprint_server_version_num": runtime.get("serverVersionNum"),
+        "fingerprint_verify_image": verify_image,
+        "fingerprint_at": _now(),
+        "baseline_origin": baseline_origin or "STOP",
     }
 
 
-def cmd_validate_transition(args: argparse.Namespace) -> dict:
-    validate_transition(LifecycleState(args.current), LifecycleState(args.target))
+def cmd_persist_metadata(a) -> dict:
+    row = row_from_entity(a.environment, _load(a.current_row_json))
+    now = _now()
+    updates: dict = {"last_actor": a.actor, "last_workflow_run_id": a.workflow_run_id or row.last_workflow_run_id}
+    if a.extend_hours is not None:
+        if not can_extend(row):
+            raise TransitionRefused(f"cannot extend from {row.state.value}; only READY/IN_USE")
+        updates["ttl_expires_at"] = extend_ttl(row.ttl_expires_at, a.extend_hours, now)
+    if a.hold_until is not None:
+        hold = parse_timestamp(a.hold_until)
+        validate_hold_until(hold, now)
+        updates["hold_until"] = hold
+    if a.pg_monitor_state is not None:
+        updates["pg_monitor_state"] = a.pg_monitor_state or None
+        updates["pg_monitor_observed_at"] = now
+    if a.pg_restopped:
+        updates.update(pg_stopped_at=now, db_auto_restart_risk_at=compute_db_auto_restart_risk_at(now), pg_contained_at=now)
+    if a.last_error is not None:
+        updates["last_error"] = a.last_error or None
+    return {"entity": row_to_entity(replace(row, **updates)), "etag": row.etag}
+
+
+def cmd_adopt_dormant(a) -> dict:
+    """A-05: insert-only DORMANT, only with complete observed evidence and the
+    exact operator confirmation string."""
+    validate_environment(a.environment)
+    if a.confirm != f"ADOPT-DORMANT-{a.environment}":
+        raise TransitionRefused("adoption requires confirm=ADOPT-DORMANT-<environment>")
+    e = json.loads(a.evidence_json)
+    evidence = AdoptionEvidence(
+        row_absent=e.get("rowAbsent"), postgres_state=e.get("postgresState"),
+        frontend_running_status=e.get("frontendRunningStatus"), backend_running_status=e.get("backendRunningStatus"),
+        job_executions_nonterminal=e.get("jobExecutionsNonTerminal"), managed_environment_present=e.get("managedEnvironmentPresent"))
+    reasons = evaluate_adoption(evidence)
+    if reasons:
+        raise TransitionRefused("adoption refused: " + "; ".join(reasons))
+    now = _now()
+    stopped = parse_timestamp(e["pgStoppedAt"]) if e.get("pgStoppedAt") else None
+    row = LifecycleRow(environment=a.environment, state=LifecycleState.DORMANT, etag="new", last_actor=a.actor,
+                       last_transition_at=now, last_workflow_run_id=a.workflow_run_id, last_operation_kind="ADOPT",
+                       pg_stopped_at=stopped,
+                       # Unknown stop time is pessimistic: risk "now" so the monitor re-stops on first sighting.
+                       db_auto_restart_risk_at=compute_db_auto_restart_risk_at(stopped) if stopped else now,
+                       adoption_evidence_sha256=hashlib.sha256(json.dumps(e, sort_keys=True).encode()).hexdigest())
+    return {"entity": row_to_entity(row), "insertOnly": True}
+
+
+# ---- evaluations ---------------------------------------------------------------
+
+def _tri(value: str | None) -> bool | None:
+    return {"true": True, "false": False}.get((value or "").lower())
+
+
+def cmd_evaluate_stop(a) -> dict:
+    row = row_from_entity(a.environment, _load(a.current_row_json))
+    executions = None if a.migration_executions_json in (None, "", "ERROR") else json.loads(a.migration_executions_json)
+    runs = None if a.deploy_runs_json in (None, "", "ERROR") else json.loads(a.deploy_runs_json)
+    reasons = evaluate_stop_preconditions(StopPreconditions(
+        migration_job_running=migration_job_running(executions) if executions is not None else None,
+        deployment_in_progress=deployment_in_progress(runs, a.environment) if runs is not None else None,
+        hold_active=is_hold_active(row, _now())))
+    if reasons:
+        raise TransitionRefused("stop refused: " + "; ".join(reasons))
+    return {"canStop": True}
+
+
+def cmd_evaluate_ready(a) -> dict:
+    e = json.loads(a.evidence_json)
+    if a.current_row_json:
+        row = row_from_entity(a.environment, _load(a.current_row_json))
+        bound = bool(row.verify_execution_name) and row.operation_id == a.operation_id
+        # db-verify PASS and fingerprint equality are taken ONLY from the row
+        # written by this operation's verified Start run, never from the caller.
+        e["dbVerifyPassed"] = bound
+        e["fingerprintMatchesRecorded"] = bound
+    missing = evaluate_ready(ReadyEvidence(*(e.get(k) for k in (
+        "dbVerifyPassed", "fingerprintMatchesRecorded", "backendHealthOk", "frontendOk",
+        "unauthenticatedRequestRejected", "operatorAttestedAuthentication", "ownershipValid"))))
+    if missing:
+        raise TransitionRefused("READY refused; missing: " + "; ".join(missing))
+    return {"ready": True}
+
+
+def cmd_compare_fingerprint(a) -> dict:
+    row = row_from_entity(a.environment, _load(a.current_row_json))
+    evidence = json.loads(a.evidence_json)
+    if evidence.get("status") != "PASS":
+        raise TransitionRefused("db-verify evidence is not PASS: " + ",".join(evidence.get("reasons", [])))
+    recorded = None
+    if row.content_fingerprint:
+        recorded = {"contentFingerprint": row.content_fingerprint, "schemaFingerprint": row.schema_fingerprint,
+                    "specVersion": row.fingerprint_spec_version, "serverVersionNum": row.fingerprint_server_version_num,
+                    "verifyImage": row.fingerprint_verify_image}
+    observed = {"contentFingerprint": evidence.get("contentFingerprint"), "schemaFingerprint": evidence.get("schemaFingerprint"),
+                "specVersion": evidence.get("specVersion"), "serverVersionNum": (evidence.get("runtimeMetadata") or {}).get("serverVersionNum"),
+                "verifyImage": a.verify_image}
+    verdict = compare_fingerprints(recorded, observed)
+    if verdict is not FingerprintVerdict.PASS:
+        raise TransitionRefused(verdict.value)
+    return {"verdict": verdict.value}
+
+
+def cmd_classify_postgres(a) -> dict:
+    row = row_from_entity(a.environment, _load(a.current_row_json))
+    state = None if a.postgres_state in (None, "", "ERROR") else a.postgres_state
+    return {"result": classify_postgres(row, state, _now()).value}
+
+
+def cmd_sweep_decision(a) -> dict:
+    data = _load(a.current_row_json)
+    row = row_from_entity(a.environment, data) if data else None
+    runs = None if a.deploy_runs_json in (None, "", "ERROR") else json.loads(a.deploy_runs_json)
+    running = deployment_in_progress(runs, a.environment) if runs is not None else None
+    return {"action": sweep_decision(row, now=_now(), deployment_running=running).value}
+
+
+def cmd_baseline_allowed(a) -> dict:
+    row = row_from_entity(a.environment, _load(a.current_row_json))
+    if not baseline_allowed(row):
+        raise TransitionRefused("BASELINE only from DORMANT with no recorded fingerprint")
     return {"allowed": True}
 
 
-def cmd_compute_ttl_expiry(args: argparse.Namespace) -> dict:
-    expiry = compute_ttl_expiry(_now(), args.ttl_hours)
-    return {"ttlExpiresAt": expiry.isoformat()}
+def cmd_compute_ttl_expiry(a) -> dict:
+    return {"ttlExpiresAt": compute_ttl_expiry(_now(), a.ttl_hours).isoformat()}
 
 
-def cmd_should_suppress_alerts(args: argparse.Namespace) -> dict:
-    state = None if args.lifecycle_state in (None, "unknown") else LifecycleState(args.lifecycle_state)
-    return {"suppress": should_suppress_availability_alerts(state)}
+# ---- ownership ---------------------------------------------------------------------
+
+def _own(a) -> own.Ownership:
+    return own.from_entity(_load(a.ownership_row_json))
 
 
-def cmd_extend_ttl(args: argparse.Namespace) -> dict:
-    current = datetime.fromisoformat(args.current_expiry) if args.current_expiry else None
-    new_expiry = extend_ttl(current, args.additional_hours, _now())
-    return {"ttlExpiresAt": new_expiry.isoformat()}
+def _own_out(row: own.Ownership, prior: dict) -> dict:
+    return {"entity": own.to_entity(row), "etag": prior.get("etag", ""), "fencingToken": row.fencing_token,
+            "operationId": row.owner_operation_id}
 
 
-def cmd_compute_hold_until(args: argparse.Namespace) -> dict:
-    until = compute_hold_until(_now(), args.hold_hours)
-    return {"holdUntil": until.isoformat()}
+def cmd_ownership(a) -> dict:
+    prior = _load(a.ownership_row_json)
+    row, now = own.from_entity(prior), _now()
+    op, token = a.operation_id, int(a.fencing_token or 0)
+    action = a.action
+    if action == "acquire":
+        new = own.acquire(row, operation_id=op, kind=own.OwnerKind(a.kind), actor=a.actor, run_id=a.run_id, run_attempt=a.run_attempt, now=now)
+    elif action == "continue":
+        new = own.continue_operation(row, operation_id=op, actor=a.actor, run_id=a.run_id, run_attempt=a.run_attempt, now=now)
+    elif action == "validate":
+        own.validate(row, operation_id=op, fencing_token=token, now=now)
+        return {"valid": True}
+    elif action == "renew":
+        new = own.renew(row, operation_id=op, fencing_token=token, now=now)
+    elif action == "intent":
+        new = own.record_intent(row, operation_id=op, fencing_token=token, mutation_id=a.mutation_id, kind=a.mutation_kind, target=a.target, now=now)
+    elif action == "outcome":
+        new = own.record_outcome(row, operation_id=op, fencing_token=token, mutation_id=a.mutation_id)
+    elif action == "unknown":
+        new = own.mark_unknown(row, now=now)
+    elif action == "release":
+        new = own.release(row, operation_id=op, fencing_token=token, now=now)
+    elif action == "reconcile":
+        e = json.loads(a.evidence_json)
+        ev = own.ReconcileEvidence(
+            e.get("priorRunCompleted"), parse_timestamp(e["priorRunCompletedAt"]) if e.get("priorRunCompletedAt") else None,
+            e.get("targetStateFirst"), parse_timestamp(e["targetStateFirstAt"]) if e.get("targetStateFirstAt") else None,
+            e.get("targetStateSecond"), parse_timestamp(e["targetStateSecondAt"]) if e.get("targetStateSecondAt") else None,
+            e.get("activityLogNonTerminalOps"))
+        new = own.resolve_unknown(row, evidence=ev, observed_outcome=e.get("targetStateSecond") or "?", now=now)
+    elif action == "status":
+        return {"held": row.held, "condition": row.condition.value, "pending": row.pending is not None,
+                "ownerKind": row.owner_kind.value if row.owner_kind else None, "unknownAlertDue": own.unknown_alert_due(row, now),
+                # A-04: an operation abandoned past its deadline is contained by the monitor.
+                "deadlinePassed": bool(row.held and row.operation_deadline_at and now > row.operation_deadline_at)}
+    else:
+        raise ValueError(f"unknown ownership action {action}")
+    return _own_out(new, prior)
 
 
-def cmd_compute_restart_risk(args: argparse.Namespace) -> dict:
-    stopped_at = datetime.fromisoformat(args.stopped_at)
-    risk_at = compute_db_auto_restart_risk_at(stopped_at)
-    return {"dbAutoRestartRiskAt": risk_at.isoformat()}
+# ---- verification-job execution contract (CDD-095 section 13.5) ------------------
+
+def canonical_contract(job: dict) -> dict:
+    """Projects an `az containerapp job show` document (or an execution
+    template) onto the security-relevant contract (E1-E4)."""
+    props = job.get("properties", job)
+    config = props.get("configuration", {}) or {}
+    template = props.get("template", {}) or {}
+    containers = template.get("containers") or []
+    identity = (job.get("identity") or {}).get("userAssignedIdentities") or {}
+    trigger = config.get("manualTriggerConfig") or {}
+    return {
+        "triggerType": config.get("triggerType"),
+        "replicaTimeout": config.get("replicaTimeout"),
+        "replicaRetryLimit": config.get("replicaRetryLimit"),
+        "parallelism": trigger.get("parallelism"),
+        "replicaCompletionCount": trigger.get("replicaCompletionCount"),
+        "registries": sorted(((r.get("server") or "").lower(), (r.get("identity") or "").lower()) for r in config.get("registries") or []),
+        "secrets": sorted((s.get("name"), s.get("keyVaultUrl"), (s.get("identity") or "").lower(), "value" in s and s.get("value") is not None)
+                          for s in config.get("secrets") or []),
+        "identities": sorted(k.lower() for k in identity),
+        "initContainers": len(template.get("initContainers") or []),
+        "volumes": len(template.get("volumes") or []),
+        "containers": [{
+            "image": c.get("image"), "command": c.get("command"), "args": c.get("args"),
+            "env": sorted((e.get("name"), e.get("value"), e.get("secretRef")) for e in c.get("env") or []),
+            "resources": {"cpu": str((c.get("resources") or {}).get("cpu")), "memory": (c.get("resources") or {}).get("memory")},
+            "probes": len(c.get("probes") or []), "volumeMounts": len(c.get("volumeMounts") or []),
+        } for c in containers],
+    }
 
 
-def cmd_evaluate_stop_preconditions(args: argparse.Namespace) -> dict:
-    reasons = evaluate_stop_preconditions(StopPreconditions(
-        migration_job_running=args.migration_job_running,
-        deployment_in_progress=args.deployment_in_progress,
-        hold_active=args.hold_active,
-        unsafe_long_running_session=args.unsafe_long_running_session,
-    ))
-    return {"canStop": len(reasons) == 0, "reasons": reasons}
+def contract_sha256(contract: dict) -> str:
+    return hashlib.sha256(json.dumps(contract, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def cmd_evaluate_demo_ready(args: argparse.Namespace) -> dict:
-    def _tri(value: str | None) -> bool | None:
-        if value is None or value == "unknown":
-            return None
-        return value == "true"
-
-    result = evaluate_demo_ready(DemoReadinessResult(
-        frontend_reachable=args.frontend_reachable == "true",
-        backend_healthy=args.backend_healthy == "true",
-        db_reachable=args.db_reachable == "true",
-        migration_head_correct=args.migration_head_correct == "true",
-        authenticated_request_succeeds=_tri(args.authenticated_request_succeeds),
-        demo_tenant_exists=_tri(args.demo_tenant_exists),
-        golden_thread_finding_exists=_tri(args.golden_thread_finding_exists),
-    ))
-    return {"result": result}
+def cmd_verify_contract(a) -> dict:
+    """E3 pre/post check of the job DEFINITION (identity set included)
+    against the pinned contract hash. The full contract holds resource IDs
+    (OPERATIONALLY-SENSITIVE), so only its SHA-256 is pinned (PUBLIC-SAFE)."""
+    actual = contract_sha256(canonical_contract(json.loads(a.job_json)))
+    if not a.expected_contract_sha256 or actual != a.expected_contract_sha256:
+        raise TransitionRefused("verify job definition deviates from the pinned execution contract")
+    return {"contractSha256": actual}
 
 
-def cmd_classify_postgres_state(args: argparse.Namespace) -> dict:
-    def _tri(value: str | None) -> bool | None:
-        if value is None or value == "unknown":
-            return None
-        return value == "true"
-
-    result = classify_unexpected_postgres_state(
-        lifecycle_state=LifecycleState(args.lifecycle_state),
-        postgres_reports_ready=args.postgres_reports_ready == "true",
-        now=_now(),
-        stopped_at=datetime.fromisoformat(args.stopped_at) if args.stopped_at else None,
-        maintenance_window_recheck_passed=_tri(args.recheck_passed),
-    )
-    return {"result": result}
-
-
-def cmd_apply_transition(args: argparse.Namespace) -> dict:
-    """Noetva R4-I: the only CLI surface for lifecycle_controller.py's
-    apply_transition() -- the pure function that has always been "the one
-    function every workflow step calls to move a row forward" per its own
-    docstring, but that no workflow could previously reach (R4-DRG D1).
-    `--current-row-json` is exactly `lifecycle_table_read`'s own stdout
-    shape: `{}` for a genuinely missing row, or the full read entity
-    (including `etag`) otherwise. `--ttl-expires-at`/
-    `--db-auto-restart-risk-at` are optional companions for the two
-    terminal transitions (READY, DORMANT) that must persist an extra
-    field atomically alongside the state change -- layered on via a plain
-    dataclass replace() AFTER apply_transition() itself has already
-    validated and produced the transition; this is CLI-layer field
-    merging, not new transition semantics."""
-    data = json.loads(args.current_row_json)
-    row, is_new = _row_from_dict(args.environment, data)
-    new_row = apply_transition(
-        row,
-        LifecycleState(args.target),
-        expected_etag=row.etag,
-        new_etag="pending",
-        actor=args.actor,
-        now=_now(),
-        workflow_run_id=args.workflow_run_id,
-        error=args.error,
-    )
-    if args.ttl_expires_at is not None:
-        new_row = replace(new_row, ttl_expires_at=_parse_dt(args.ttl_expires_at))
-    if args.db_auto_restart_risk_at is not None:
-        new_row = replace(new_row, db_auto_restart_risk_at=_parse_dt(args.db_auto_restart_risk_at))
-    return {"entity": _row_to_entity(new_row), "isNewRow": is_new}
+def cmd_verify_accept(a) -> dict:
+    """E4: evidence is accepted only if the job definition still matches the
+    pinned contract, the EXECUTION template equals the definition template
+    (no start-time override), the execution succeeded, it was started by the
+    executor principal, and the evidence names this execution."""
+    job = json.loads(a.job_json)
+    contract = canonical_contract(job)
+    execution = json.loads(a.execution_json)
+    exec_template = canonical_contract({"properties": {"template": (execution.get("properties") or {}).get("template") or {}}})
+    reasons = []
+    if contract_sha256(contract) != a.expected_contract_sha256:
+        reasons.append("job definition deviates from the pinned execution contract")
+    if exec_template["containers"] != contract["containers"] or exec_template["initContainers"] != 0:
+        reasons.append("execution template differs from the contract (start-time override)")
+    if (execution.get("properties") or {}).get("status") != "Succeeded":
+        reasons.append("execution did not succeed")
+    if not a.start_caller or a.start_caller.lower() != a.executor_principal_id.lower():
+        reasons.append("execution was not started by the verify executor")
+    evidence = json.loads(a.evidence_json)
+    if evidence.get("executionName") != execution.get("name"):
+        reasons.append("evidence does not name this execution")
+    if reasons:
+        raise TransitionRefused("; ".join(reasons))
+    return {"accepted": True, "status": evidence.get("status")}
 
 
-def cmd_persist_metadata(args: argparse.Namespace) -> dict:
-    """Noetva R4-I: persists a metadata-only update that does NOT change
-    lifecycle state -- Extend's ttlExpiresAt, Hold's holdUntil, and the
-    restart-monitor's bounded-recheck lastError memory all go through
-    here rather than apply-transition, because none of them corresponds
-    to an edge in lifecycle_controller.py's `_ALLOWED_TRANSITIONS` graph
-    (there is no "stay in the same state" transition). Each of
-    --ttl-expires-at/--hold-until/--last-error is independently optional:
-    omitted means "leave this field unchanged"; --last-error "" (empty
-    string) explicitly clears it, matching how every reader in this
-    codebase already treats a missing/empty lastError as "no error"."""
-    data = json.loads(args.current_row_json)
-    row, is_new = _row_from_dict(args.environment, data)
-    updates: dict = {}
-    if args.ttl_expires_at is not None:
-        updates["ttl_expires_at"] = _parse_dt(args.ttl_expires_at)
-    if args.hold_until is not None:
-        updates["hold_until"] = _parse_dt(args.hold_until)
-    if args.last_error is not None:
-        updates["last_error"] = args.last_error or None
-    new_row = replace(
-        row,
-        last_actor=args.actor,
-        last_transition_at=_now(),
-        last_workflow_run_id=args.workflow_run_id or row.last_workflow_run_id,
-        **updates,
-    )
-    return {"entity": _row_to_entity(new_row), "isNewRow": is_new}
-
+# ---- parser --------------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="lifecycle_cli")
-    sub = parser.add_subparsers(dest="command", required=True)
+    p = argparse.ArgumentParser(prog="lifecycle_cli")
+    sub = p.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("validate-transition")
-    p.add_argument("--current", required=True)
-    p.add_argument("--target", required=True)
-    p.set_defaults(func=cmd_validate_transition)
+    def add(name, func, *args):
+        s = sub.add_parser(name)
+        for arg in args:
+            if isinstance(arg, tuple):
+                s.add_argument(arg[0], **arg[1])
+            else:
+                s.add_argument(arg, default=None)
+        s.set_defaults(func=func)
+        return s
 
-    p = sub.add_parser("compute-ttl-expiry")
-    p.add_argument("--ttl-hours", type=int, required=True)
-    p.set_defaults(func=cmd_compute_ttl_expiry)
-
-    p = sub.add_parser("should-suppress-alerts")
-    p.add_argument("--lifecycle-state", default="unknown", help="A LifecycleState name, or 'unknown'/omitted if the row could not be read")
-    p.set_defaults(func=cmd_should_suppress_alerts)
-
-    p = sub.add_parser("extend-ttl")
-    p.add_argument("--current-expiry", default=None)
-    p.add_argument("--additional-hours", type=float, required=True)
-    p.set_defaults(func=cmd_extend_ttl)
-
-    p = sub.add_parser("compute-hold-until")
-    p.add_argument("--hold-hours", type=float, required=True)
-    p.set_defaults(func=cmd_compute_hold_until)
-
-    p = sub.add_parser("compute-restart-risk")
-    p.add_argument("--stopped-at", required=True)
-    p.set_defaults(func=cmd_compute_restart_risk)
-
-    p = sub.add_parser("evaluate-stop-preconditions")
-    p.add_argument("--migration-job-running", action="store_true")
-    p.add_argument("--deployment-in-progress", action="store_true")
-    p.add_argument("--hold-active", action="store_true")
-    p.add_argument("--unsafe-long-running-session", action="store_true")
-    p.set_defaults(func=cmd_evaluate_stop_preconditions)
-
-    p = sub.add_parser("evaluate-demo-ready")
-    p.add_argument("--frontend-reachable", required=True)
-    p.add_argument("--backend-healthy", required=True)
-    p.add_argument("--db-reachable", required=True)
-    p.add_argument("--migration-head-correct", required=True)
-    p.add_argument("--authenticated-request-succeeds", default="unknown")
-    p.add_argument("--demo-tenant-exists", default="unknown")
-    p.add_argument("--golden-thread-finding-exists", default="unknown")
-    p.set_defaults(func=cmd_evaluate_demo_ready)
-
-    p = sub.add_parser("classify-postgres-state")
-    p.add_argument("--lifecycle-state", required=True)
-    p.add_argument("--postgres-reports-ready", required=True)
-    p.add_argument("--stopped-at", default=None)
-    p.add_argument("--recheck-passed", default="unknown")
-    p.set_defaults(func=cmd_classify_postgres_state)
-
-    p = sub.add_parser("apply-transition")
-    p.add_argument("--environment", required=True)
-    p.add_argument("--current-row-json", required=True)
-    p.add_argument("--target", required=True)
-    p.add_argument("--actor", required=True)
-    p.add_argument("--workflow-run-id", default=None)
-    p.add_argument("--error", default=None)
-    p.add_argument("--ttl-expires-at", default=None)
-    p.add_argument("--db-auto-restart-risk-at", default=None)
-    p.set_defaults(func=cmd_apply_transition)
-
-    p = sub.add_parser("persist-metadata")
-    p.add_argument("--environment", required=True)
-    p.add_argument("--current-row-json", required=True)
-    p.add_argument("--actor", required=True)
-    p.add_argument("--workflow-run-id", default=None)
-    p.add_argument("--ttl-expires-at", default=None)
-    p.add_argument("--hold-until", default=None)
-    p.add_argument("--last-error", default=None)
-    p.set_defaults(func=cmd_persist_metadata)
-
-    return parser
+    env = ("--environment", {"required": True})
+    row = ("--current-row-json", {"default": "{}"})
+    ownrow = ("--ownership-row-json", {"default": "{}"})
+    add("apply-transition", cmd_apply_transition, env, row, ownrow, ("--target", {"required": True}), ("--actor", {"required": True}),
+        ("--operation-id", {"required": True}), ("--fencing-token", {"required": True}), "--operation-kind",
+        "--workflow-run-id", "--error", "--ttl-expires-at", "--pg-stopped-at", "--fingerprint-evidence-json", "--verify-image", "--baseline-origin", "--verify-execution-name")
+    add("persist-metadata", cmd_persist_metadata, env, row, ("--actor", {"required": True}), "--workflow-run-id",
+        ("--extend-hours", {"type": float, "default": None}), "--hold-until", "--pg-monitor-state",
+        ("--pg-restopped", {"action": "store_true"}), "--last-error")
+    add("adopt-dormant", cmd_adopt_dormant, env, ("--evidence-json", {"required": True}), ("--confirm", {"required": True}),
+        ("--actor", {"required": True}), "--workflow-run-id")
+    add("evaluate-stop", cmd_evaluate_stop, env, row, "--migration-executions-json", "--deploy-runs-json")
+    add("evaluate-ready", cmd_evaluate_ready, ("--evidence-json", {"required": True}), ("--environment", {"default": "dev"}),
+        ("--current-row-json", {"default": None}), "--operation-id")
+    add("compare-fingerprint", cmd_compare_fingerprint, env, row, ("--evidence-json", {"required": True}), ("--verify-image", {"required": True}))
+    add("classify-postgres", cmd_classify_postgres, env, row, "--postgres-state")
+    add("contract-sha256", lambda a: {"contractSha256": contract_sha256(canonical_contract(json.loads(a.job_json)))}, ("--job-json", {"required": True}))
+    add("sweep-decision", cmd_sweep_decision, env, row, "--deploy-runs-json")
+    add("baseline-allowed", cmd_baseline_allowed, env, row)
+    add("compute-ttl-expiry", cmd_compute_ttl_expiry, ("--ttl-hours", {"type": int, "required": True}))
+    add("ownership", cmd_ownership, ("action", {"choices": ["acquire", "continue", "validate", "renew", "intent", "outcome", "unknown", "release", "reconcile", "status"]}),
+        ownrow, "--operation-id", "--fencing-token", "--kind", "--actor", "--run-id", "--run-attempt",
+        "--mutation-id", "--mutation-kind", "--target", "--evidence-json")
+    add("verify-contract", cmd_verify_contract, ("--job-json", {"required": True}), ("--expected-contract-sha256", {"required": True}))
+    add("verify-accept", cmd_verify_accept, ("--job-json", {"required": True}), ("--execution-json", {"required": True}),
+        ("--evidence-json", {"required": True}), ("--expected-contract-sha256", {"required": True}), "--start-caller",
+        ("--executor-principal-id", {"required": True}))
+    return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    args = build_parser().parse_args(argv)
     try:
         result = args.func(args)
-    except (TransitionRefused, LockConflict, ValueError) as exc:
-        print(json.dumps({"error": str(exc)}))
+    except (TransitionRefused, LockConflict, Uninitialized, own.OwnershipRefused, ValueError, KeyError) as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}))
         return 1
     print(json.dumps(result))
     return 0
