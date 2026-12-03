@@ -223,6 +223,42 @@ def check_mutation_failure_is_unknown():
           "Part 45a: adoption gate, order, health/auth, cost, restrictions, retirement" if sec else "Part 45a missing")
 
 
+def check_trusted_fingerprint_writers():
+    """F9: the exhaustive writer-path audit, pinned. A trusted fingerprint is
+    written only by the Stop checkpoint (ops lifecycle_stop_database) and the
+    Baseline step; the Start's verification is persisted only through
+    record-start-verification; nothing clears an integrity failure."""
+    sources = {"az_lifecycle_ops.sh": read(OPS)} | {wf.name: "\n".join(_run_blocks(wf)) for wf in AZURE_WORKFLOWS}
+    writers = sorted(n for n, src in sources.items() if "--fingerprint-evidence-json" in src)
+    check("[STATIC] F9-fingerprint-writers-exhaustive", writers == ["az_lifecycle_ops.sh", "azure-lifecycle-reconcile.yml"],
+          f"writers={writers}")
+    ops = read(OPS)
+    ops_writer_fns = [m for m in re.findall(r"^([a-z_]+)\(\) \{[\s\S]*?^\}", ops, re.MULTILINE)
+                      if "--fingerprint-evidence-json" in ops[ops.index(m + "() {"):ops.index("\n}\n", ops.index(m + "() {"))]]
+    check("[STATIC] F9-ops-fingerprint-writer-is-stop-checkpoint-only", ops_writer_fns == ["lifecycle_stop_database"], f"functions={ops_writer_fns}")
+    compare_users = sorted(n for n, src in sources.items() if "compare-fingerprint" in src)
+    start = sources["azure-lifecycle-start.yml"]
+    check("[STATIC] F9-start-verification-persisted", not compare_users and "lifecycle_record_start_verification" in start,
+          f"compare-fingerprint users={compare_users}")
+    cli = read(LIFECYCLE / "lifecycle_cli.py")
+    record = cli[cli.index("def cmd_record_start_verification"):cli.index("def cmd_stop_mode")]
+    elsewhere = cli.replace(record, "")
+    check("[STATIC] F9-integrity-failure-set-only-by-start-verification-never-cleared",
+          "integrity_failure_at=" in record and "integrity_failure_at" not in elsewhere.replace("integrity_unresolved", "")
+          and "integrity_failure_at=None" not in cli + read(LIFECYCLE / "lifecycle_controller.py"),
+          "no CLI path clears or rewrites the integrity failure")
+    stop = read(WORKFLOWS / "azure-lifecycle-stop.yml")
+    check("[STATIC] F9-stop-verifies-only-verified-chains",
+          re.search(r"STOPPING_VERIFYING_DATA[^\n]*\n\s*if: env\.NOETVA_STOP_MODE == 'CHECKPOINT'", stop) is not None,
+          "db-verify at Stop runs only in CHECKPOINT mode")
+    deploy = "\n".join(_run_blocks(WORKFLOWS / "azure-deploy.yml"))
+    owned_lines = set(_strip_unowned_deploy_branches(deploy).splitlines())
+    unowned = "\n".join(ln for ln in deploy.splitlines() if ln not in owned_lines)
+    check("[STATIC] deploy-staging-prod-path-unchanged-semantics",
+          "update_wait" not in unowned and "az containerapp update" in unowned and "az containerapp job update" in unowned,
+          "staging/prod keep the CDD-087 direct update (no lifecycle read-back contract)")
+
+
 def check_mutation_confinement():
     ops = read(OPS)
     ops_funcs, ops_stray = _functions_with_mutations(ops)
@@ -241,6 +277,8 @@ def check_mutation_confinement():
     wf_problems = []
     for wf in AZURE_WORKFLOWS:
         for block in _run_blocks(wf):
+            if wf.name == "azure-deploy.yml":
+                block = _strip_unowned_deploy_branches(block)
             funcs, stray = _functions_with_mutations(block)
             wf_problems += [f"{wf.name}: stray mutation '{s}'" for s in stray]
             for fn in funcs:
@@ -431,6 +469,7 @@ FAKE_AZ = r'''#!/usr/bin/env python3
 #   FAKE_FAIL_AFTER_ACCEPT=<op>  apply the change, then exit 1 (lost response)
 #   FAKE_FAIL_NO_ACCEPT=<op>     exit 1 now; the change appears on a LATER read
 #   FAKE_SHOW_FAIL=<kind>        every read of that kind fails (polling failure)
+#   FAKE_UPDATE_DRIFT=1          an update also changes a non-image template property
 import json, os, sys
 from pathlib import Path
 a = sys.argv[1:]
@@ -453,6 +492,14 @@ def mutate(op, apply):
 def settle_delayed(op, apply):
     if op in world["delayed"]:
         world["delayed"].remove(op); apply(); save()
+def arm(res):
+    return {"properties": {"provisioningState": res["provisioningState"],
+                           "template": {"containers": [{"name": "main", "image": res["image"], "env": res.get("env", [])}],
+                                        "revisionSuffix": res.get("revision", "r1")}}}
+def update(res):
+    res.update(image=opt("--image"), provisioningState="Succeeded", revision=f"r{int(res.get('revision', 'r1')[1:]) + 1}")
+    if os.environ.get("FAKE_UPDATE_DRIFT") == "1":
+        res["env"] = [{"name": "DRIFT", "value": "1"}]
 def show_fail(kind):
     if os.environ.get("FAKE_SHOW_FAIL") == kind:
         print("transient read failure", file=sys.stderr); sys.exit(1)
@@ -511,11 +558,11 @@ if a[:1] == ["containerapp"] and len(a) > 1 and a[1] in ("show", "start", "stop"
         elif "join" in q: print(f"{app['image']} {app['provisioningState']}")
         elif q.startswith("{image"): print(json.dumps({"image": app["image"], "provisioningState": app["provisioningState"]}))
         elif "containers[0].image" in q: print(app["image"])
-        else: print(json.dumps(app))
+        else: print(json.dumps(arm(app)))
         sys.exit(0)
     if a[1] == "start": mutate("app_start", lambda: app.update(runningStatus="Running"))
     if a[1] == "stop": mutate("app_stop", lambda: app.update(runningStatus="Stopped"))
-    if a[1] == "update": mutate("app_update", lambda: app.update(image=opt("--image"), provisioningState="Succeeded"))
+    if a[1] == "update": mutate("app_update", lambda: update(app))
 if a[:2] == ["containerapp", "job"]:
     if a[2] == "list":
         print("\n".join(world["jobs"])); sys.exit(0)
@@ -527,10 +574,10 @@ if a[:2] == ["containerapp", "job"]:
         elif "join" in q: print(f"{job['image']} {job['provisioningState']}")
         elif q.startswith("{image"): print(json.dumps({"image": job["image"], "provisioningState": job["provisioningState"]}))
         elif "containers[0].image" in q: print(job["image"])
-        else: print(json.dumps(job))
+        else: print(json.dumps(arm(job)))
         save(); sys.exit(0)
     if a[2] == "update":
-        mutate("job_update", lambda: job.update(image=opt("--image"), provisioningState="Succeeded"))
+        mutate("job_update", lambda: update(job))
     if a[2] == "start":
         ex = {"name": f"{name}-x{len(job['executions']) + 1}", "status": os.environ.get("FAKE_EXEC_STATUS", "Succeeded"),
               "startTime": os.environ.get("FAKE_NOW_ISO", "2099-01-01T00:00:00+00:00")}
@@ -663,7 +710,9 @@ reset_env() {  # fresh DORMANT-adopted dev with the given state and a running wo
   unset NOETVA_OPERATION_ID NOETVA_FENCING_TOKEN NOETVA_OPERATION_KIND FAKE_FAIL_AFTER_ACCEPT FAKE_FAIL_NO_ACCEPT FAKE_SHOW_FAIL
   world "$RUNNING_WORLD"
   lifecycle_row_write dev state "$(lc_cli adopt-dormant --environment dev --confirm ADOPT-DORMANT-dev --actor v2 --evidence-json "$ev" | jq -c .entity)" INSERT >/dev/null
-  python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["state"]=sys.argv[2]; json.dump(d, open(p, "w"))' "$T/noetva-state.json" "$1"
+  python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["state"]=sys.argv[2]
+if sys.argv[2] in ("READY", "IN_USE"): d["dataVerifiedOperationId"]="op-verified"   # READY is only reachable through a verified Start
+json.dump(d, open(p, "w"))' "$T/noetva-state.json" "$1"
 }
 age_ownership() {  # simulate 5 h passing for the current owner (lease, deadline, intent)
   python3 -I -c 'import json,sys,datetime as d
@@ -715,8 +764,9 @@ lifecycle_reconcile_pending dev "$RG" >/dev/null 2>&1
 
 reset_env READY
 ownership_acquire dev DEPLOY >/dev/null
-MUT_EXPECTED=img@sha256:new MUT_PRIOR=img@sha256:old FAKE_FAIL_AFTER_ACCEPT=job_update \
-  mutate_with_ownership dev job_update noetva-dev-eus2-migrate containerapp_job_update_wait "$RG" noetva-dev-eus2-migrate img@sha256:new >/dev/null 2>&1
+IFS=$'\t' read -r e p sha < <(update_contract_pair "$(containerapp_job_contract "$RG" noetva-dev-eus2-migrate)" img@sha256:new)
+MUT_EXPECTED="$e" MUT_PRIOR="$p" FAKE_FAIL_AFTER_ACCEPT=job_update \
+  mutate_with_ownership dev job_update noetva-dev-eus2-migrate containerapp_job_update_wait "$RG" noetva-dev-eus2-migrate img@sha256:new "$sha" >/dev/null 2>&1
 age_ownership
 lifecycle_reconcile_pending dev "$RG" >/dev/null 2>&1
 [ -z "$(own pendingMutationId)" ] && [ "$(calls 'containerapp job update')" = 1 ] && result f3-job-update-reconciled-by-configuration PASS || result f3-job-update-reconciled-by-configuration FAIL
@@ -794,6 +844,176 @@ lifecycle_release_abandoned dev >/dev/null 2>&1
 [ "$(st)" = READY ] && [ "$(napp frontend)" = Running ] && [ "$(wpg)" = Ready ] && ! grep -qE "containerapp (stop|start)|flexible-server (stop|start)" "$FAKE_TABLE_DIR/calls.log" \
   && [ "$(lc_cli ownership status --ownership-row-json "$(lifecycle_row_read dev ownership)" | jq -r .held)" = false ] \
   && result f5-release-abandoned-changes-no-resource PASS || result f5-release-abandoned-changes-no-resource FAIL
+
+# ===== I1-VM-R2: F9 trusted fingerprint protection + residual F3/F5 ============
+FPA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+FPB=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+FPC=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+evidence_of() { echo "{\"status\":\"PASS\",\"contentFingerprint\":\"$1\",\"schemaFingerprint\":\"s1\",\"specVersion\":\"1\",\"runtimeMetadata\":{\"serverVersionNum\":\"170004\"},\"executionName\":\"exec-$1\"}"; }
+EVB="$FAKE_TABLE_DIR/../evidence-b.json"; evidence_of "$FPB" > "$EVB"
+EVC="$FAKE_TABLE_DIR/../evidence-c.json"; evidence_of "$FPC" > "$EVC"
+STOPPED_WORLD='{"pg":{"noetva-dev-eus2-pg":"Stopped"},"apps":{"noetva-dev-eus2-frontend":{"runningStatus":"Stopped","image":"img@sha256:old","provisioningState":"Succeeded"},"noetva-dev-eus2-backend":{"runningStatus":"Stopped","image":"img@sha256:old","provisioningState":"Succeeded"}},"jobs":{},"activity":[],"delayed":[]}'
+trust_a() {  # a DORMANT env whose LAST TRUSTED fingerprint is A, everything stopped
+  reset_env DORMANT
+  world "$STOPPED_WORLD"
+  python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.update(contentFingerprint=sys.argv[2], schemaFingerprint="s1", fingerprintSpecVersion="1", fingerprintServerVersionNum="170004", fingerprintVerifyImage="verify@sha256:v2", baselineOrigin="ADOPTED_MANUAL"); json.dump(d, open(p, "w"))' "$T/noetva-state.json" "$FPA"
+}
+fld() { lifecycle_row_read dev state | jq -r ".$1 // \"\""; }
+set_world() { world "$(jq -c "$1" "$FAKE_TABLE_DIR/world.json")"; }
+drop() { ownership_release dev >/dev/null 2>&1; unset NOETVA_OPERATION_ID; }
+start_to_verification() {  # a Start up to STARTING_VERIFYING_DATA (PostgreSQL started under START ownership)
+  ownership_acquire dev START >/dev/null && lifecycle_transition dev START_REQUESTED && lifecycle_transition dev STARTING_DATABASE \
+    && mutate_with_ownership dev pg_start "$PG" postgres_start_wait "$RG" "$PG" && lifecycle_transition dev STARTING_VERIFYING_DATA
+}
+start_failure_handler() { lifecycle_fail_current_operation dev "start failed" >/dev/null 2>&1; drop; }
+full_stop() { lifecycle_stop_begin dev "$RG" >/dev/null 2>&1 && lifecycle_stop_apps dev "$RG" >/dev/null 2>&1 && lifecycle_stop_database dev "$RG" "$1" >/dev/null 2>&1; }
+
+# F9-1: trusted A, observed B -> FAILED_START with evidence; A preserved
+trust_a; start_to_verification >/dev/null 2>&1
+lifecycle_record_start_verification dev "$(cat "$EVB")" >/dev/null 2>&1; rc=$?
+[ "$rc" = 1 ] && [ "$(st)" = FAILED_START ] && [ "$(fld contentFingerprint)" = "$FPA" ] && [ "$(fld integrityFailureVerdict)" = DATA_FINGERPRINT_MISMATCH ] \
+  && [ "$(fld integrityObservedContentFingerprint)" = "$FPB" ] && [ -z "$(fld dataVerifiedOperationId)" ] \
+  && result f9-mismatch-recorded-trusted-a-preserved PASS || result f9-mismatch-recorded-trusted-a-preserved FAIL
+lifecycle_transition dev STARTING_APPLICATION >/dev/null 2>&1 && result f9-apps-cannot-start-after-mismatch FAIL || result f9-apps-cannot-start-after-mismatch PASS
+start_failure_handler
+
+# F9-8 safe shutdown remains possible; F9-1 the Stop preserves A and the failure, without a PostgreSQL restart
+set_world '.apps["noetva-dev-eus2-backend"].runningStatus="Running"'
+lifecycle_stop_begin dev "$RG" >/dev/null 2>&1; rc=$?; mode=$NOETVA_STOP_MODE; unset NOETVA_OPERATION_ID
+[ "$rc" = 0 ] && [ "$mode" = INTEGRITY_SHUTDOWN ] && [ "$(wpg)" = Stopped ] && [ "$(napp backend)" = Stopped ] \
+  && result f9-integrity-failure-safe-shutdown PASS || result f9-integrity-failure-safe-shutdown FAIL
+[ "$(st)" = FAILED_START ] && [ "$(fld contentFingerprint)" = "$FPA" ] && [ -n "$(fld integrityFailureAt)" ] && [ "$(calls 'postgres flexible-server start')" = 1 ] \
+  && result f9-stop-preserves-trusted-a-and-failure PASS || result f9-stop-preserves-trusted-a-and-failure FAIL
+
+# F9-2: a subsequent Start (retry) cannot proceed, so B can never be accepted
+ownership_acquire dev START >/dev/null
+lifecycle_transition dev START_REQUESTED >/dev/null 2>&1 && R=FAIL || R=PASS
+drop; result f9-restart-refused-while-unresolved "$R"
+
+# F9-5: Adopt and Baseline cannot bypass
+lc_cli baseline-allowed --environment dev --current-row-json "$(lifecycle_row_read dev state)" >/dev/null 2>&1 && result f9-baseline-refused FAIL || result f9-baseline-refused PASS
+lifecycle_row_write dev state "$(lc_cli adopt-dormant --environment dev --confirm ADOPT-DORMANT-dev --actor v2 --evidence-json "$ev" | jq -c .entity)" INSERT >/dev/null 2>&1 \
+  && result f9-adopt-cannot-overwrite FAIL || result f9-adopt-cannot-overwrite PASS
+
+# F9-4: monitor containment (PostgreSQL auto-restarted) cannot overwrite trusted evidence
+set_world '.pg["noetva-dev-eus2-pg"]="Ready"'
+ownership_acquire dev CONTAINMENT >/dev/null && lifecycle_contain dev "$RG" >/dev/null 2>&1 && lifecycle_metadata dev --pg-restopped --pg-monitor-state "" >/dev/null
+drop
+[ "$(wpg)" = Stopped ] && [ "$(fld contentFingerprint)" = "$FPA" ] && [ "$(fld integrityObservedContentFingerprint)" = "$FPB" ] && [ "$(st)" = FAILED_START ] \
+  && result f9-containment-preserves-evidence PASS || result f9-containment-preserves-evidence FAIL
+
+# F9-3: neither the Stop state machine nor Stop recovery is reachable while unresolved
+ownership_acquire dev STOP >/dev/null
+lifecycle_transition dev DRAIN_REQUESTED >/dev/null 2>&1 && R=FAIL || R=PASS
+drop; result f9-stop-states-unreachable "$R"
+lifecycle_stop_recover_begin dev "$RG" >/dev/null 2>&1 && R=FAIL || R=PASS
+unset NOETVA_OPERATION_ID; result f9-recovery-cannot-clear "$R"
+
+# F9-6: a Stop killed inside the integrity shutdown, then reconciled and retried, keeps the failure
+set_world '.pg["noetva-dev-eus2-pg"]="Ready"'
+killed "ownership_acquire dev STOP; postgres_stop_wait() { az postgres flexible-server stop --resource-group \"\$1\" --name \"\$2\" --no-wait --output none; kill -9 \$\$; }; lifecycle_contain dev $RG"
+age_ownership; lifecycle_reconcile_pending dev "$RG" >/dev/null 2>&1; unset NOETVA_OPERATION_ID
+lifecycle_stop_begin dev "$RG" >/dev/null 2>&1; rc=$?; unset NOETVA_OPERATION_ID
+[ "$rc" = 0 ] && [ "$(st)" = FAILED_START ] && [ "$(fld contentFingerprint)" = "$FPA" ] && [ "$(fld integrityFailureVerdict)" = DATA_FINGERPRINT_MISMATCH ] && [ "$(wpg)" = Stopped ] \
+  && result f9-cancel-reconcile-retry-keeps-failure PASS || result f9-cancel-reconcile-retry-keeps-failure FAIL
+
+# F9-6: a Start killed after verification but before the write grants no trust; the Stop keeps A
+trust_a; start_to_verification >/dev/null 2>&1
+killed "lifecycle_record_start_verification() { kill -9 \$\$; }; lifecycle_record_start_verification dev x"
+age_ownership                                                            # the monitor contains the abandoned Start
+ownership_acquire dev CONTAINMENT >/dev/null && lifecycle_contain dev "$RG" >/dev/null 2>&1 && lifecycle_fail_current_operation dev "deadline" >/dev/null
+drop
+full_stop "$EVB"; mode=$NOETVA_STOP_MODE; unset NOETVA_OPERATION_ID
+[ "$(st)" = DORMANT ] && [ "$mode" = NO_CHECKPOINT ] && [ "$(fld contentFingerprint)" = "$FPA" ] && [ -z "$(fld integrityFailureAt)" ] && [ "$(calls 'postgres flexible-server start')" = 1 ] \
+  && result f9-kill-before-write-grants-no-trust PASS || result f9-kill-before-write-grants-no-trust FAIL
+start_to_verification >/dev/null 2>&1
+lifecycle_record_start_verification dev "$(cat "$EVB")" >/dev/null 2>&1
+[ "$(st)" = FAILED_START ] && [ "$(fld integrityFailureVerdict)" = DATA_FINGERPRINT_MISMATCH ] && [ "$(fld contentFingerprint)" = "$FPA" ] \
+  && result f9-next-start-redetects-mismatch PASS || result f9-next-start-redetects-mismatch FAIL
+drop
+
+# F9-7: an ETag conflict cannot overwrite trusted evidence
+trust_a; start_to_verification >/dev/null 2>&1
+row=$(lifecycle_row_read dev state); ownrow_now=$(lifecycle_row_read dev ownership)
+res=$(lc_cli record-start-verification --environment dev --current-row-json "$row" --ownership-row-json "$ownrow_now" --evidence-json "$(cat "$EVB")" \
+  --verify-image verify@sha256:v2 --actor v2 --operation-id "$NOETVA_OPERATION_ID" --fencing-token "$NOETVA_FENCING_TOKEN")
+lifecycle_metadata dev --pg-monitor-state "" >/dev/null                  # a concurrent writer moves the ETag
+_write_cli_result dev state "$row" "$res" >/dev/null 2>&1; rc=$?
+stale=$(echo "$row" | jq -r .etag)
+lifecycle_row_write dev state "$(echo "$row" | jq -c --arg b "$FPB" '.state="DORMANT" | .contentFingerprint=$b | del(.etag)')" "$stale" >/dev/null 2>&1; rc2=$?
+[ "$rc" != 0 ] && [ "$rc2" != 0 ] && [ "$(fld contentFingerprint)" = "$FPA" ] && [ "$(st)" = STARTING_VERIFYING_DATA ] \
+  && result f9-etag-conflict-cannot-overwrite PASS || result f9-etag-conflict-cannot-overwrite FAIL
+start_failure_handler
+full_stop "$EVB"; mode=$NOETVA_STOP_MODE; unset NOETVA_OPERATION_ID
+[ "$(st)" = DORMANT ] && [ "$mode" = NO_CHECKPOINT ] && [ "$(fld contentFingerprint)" = "$FPA" ] && [ "$(calls 'postgres flexible-server start')" = 1 ] \
+  && result f9-unverified-chain-stop-keeps-a-without-pg-restart PASS || result f9-unverified-chain-stop-keeps-a-without-pg-restart FAIL
+
+# Writer-path guard: a fingerprint cannot be forced through any other transition
+ownership_acquire dev BASELINE >/dev/null
+lifecycle_transition dev BASELINE_REQUESTED >/dev/null 2>&1 && R=FAIL || R=PASS          # DORMANT already has a trusted fingerprint
+lifecycle_transition dev START_REQUESTED >/dev/null 2>&1 && lifecycle_transition dev FAILED_START >/dev/null 2>&1 \
+  && lifecycle_transition dev DRAIN_REQUESTED >/dev/null 2>&1 && lifecycle_transition dev STOPPING_APPLICATION >/dev/null 2>&1 \
+  && lifecycle_transition dev STOPPING_VERIFYING_DATA >/dev/null 2>&1 && lifecycle_transition dev STOPPING_DATABASE >/dev/null 2>&1 || R=FAIL
+lifecycle_transition dev DORMANT --fingerprint-evidence-json "$(cat "$EVB")" --verify-image x >/dev/null 2>&1 && R=FAIL
+drop
+[ "$(fld contentFingerprint)" = "$FPA" ] || R=FAIL
+result f9-no-ad-hoc-fingerprint-writer "$R"
+
+# F9-9: a legitimate verified lifecycle still records its authorized Stop checkpoint
+trust_a; start_to_verification >/dev/null 2>&1
+lifecycle_record_start_verification dev "$(evidence_of "$FPA")" >/dev/null 2>&1 && lifecycle_transition dev STARTING_APPLICATION \
+  && lifecycle_transition dev VERIFYING && lifecycle_transition dev START_AWAITING_AUTH_ATTESTATION && lifecycle_transition dev READY; ok1=$?
+drop
+set_world '.apps["noetva-dev-eus2-backend"].runningStatus="Running" | .apps["noetva-dev-eus2-frontend"].runningStatus="Running"'
+full_stop "$EVC"; ok2=$?; mode=$NOETVA_STOP_MODE; unset NOETVA_OPERATION_ID
+[ "$ok1" = 0 ] && [ "$ok2" = 0 ] && [ "$mode" = CHECKPOINT ] && [ "$(st)" = DORMANT ] && [ "$(fld contentFingerprint)" = "$FPC" ] && [ "$(fld baselineOrigin)" = STOP ] \
+  && [ -z "$(fld dataVerifiedOperationId)" ] && result f9-verified-lifecycle-records-checkpoint PASS || result f9-verified-lifecycle-records-checkpoint FAIL
+# a verified chain that failed after the apps ran also checkpoints (legitimate application activity)
+start_to_verification >/dev/null 2>&1
+lifecycle_record_start_verification dev "$(evidence_of "$FPC")" >/dev/null 2>&1 && lifecycle_transition dev STARTING_APPLICATION >/dev/null \
+  && lifecycle_transition dev FAILED_START --error "health check" >/dev/null
+drop
+ownership_acquire dev START >/dev/null
+lifecycle_transition dev START_REQUESTED >/dev/null 2>&1 && R=FAIL || R=PASS                 # apps ran: checkpoint first
+drop; result f9-verified-failed-start-must-checkpoint-before-restart "$R"
+full_stop "$EVB"; mode=$NOETVA_STOP_MODE; unset NOETVA_OPERATION_ID
+[ "$(st)" = DORMANT ] && [ "$mode" = CHECKPOINT ] && [ "$(fld contentFingerprint)" = "$FPB" ] \
+  && result f9-verified-failed-start-checkpoints PASS || result f9-verified-failed-start-checkpoints FAIL
+
+# Baseline: retry after FAILED_BASELINE records the first fingerprint; a second Baseline is refused
+reset_env DORMANT; world "$STOPPED_WORLD"
+ownership_acquire dev BASELINE >/dev/null
+lifecycle_transition dev BASELINE_REQUESTED >/dev/null 2>&1 && lifecycle_transition dev FAILED_BASELINE --error "verify failed" >/dev/null 2>&1 \
+  && lifecycle_transition dev BASELINE_REQUESTED >/dev/null 2>&1 && lifecycle_transition dev BASELINE_VERIFYING_DATA >/dev/null 2>&1 \
+  && lifecycle_transition dev DORMANT --fingerprint-evidence-json "$(evidence_of "$FPA")" --verify-image verify@sha256:v2 --baseline-origin ADOPTED_MANUAL >/dev/null 2>&1; ok1=$?
+lifecycle_transition dev BASELINE_REQUESTED >/dev/null 2>&1 && R=FAIL || R=PASS
+drop
+[ "$ok1" = 0 ] && [ "$R" = PASS ] && [ "$(fld contentFingerprint)" = "$FPA" ] && [ "$(fld baselineOrigin)" = ADOPTED_MANUAL ] \
+  && result baseline-retry-records-first-fingerprint-only PASS || result baseline-retry-records-first-fingerprint-only FAIL
+
+# Residual F3: an update that changes ANY other configuration is never "applied"
+reset_env READY
+ownership_acquire dev DEPLOY >/dev/null
+IFS=$'\t' read -r e p sha < <(update_contract_pair "$(containerapp_job_contract "$RG" noetva-dev-eus2-migrate)" img@sha256:new)
+FAKE_UPDATE_DRIFT=1 MUT_EXPECTED="$e" MUT_PRIOR="$p" mutate_with_ownership dev job_update noetva-dev-eus2-migrate containerapp_job_update_wait "$RG" noetva-dev-eus2-migrate img@sha256:new "$sha" >/dev/null 2>&1; rc=$?
+age_ownership
+lifecycle_reconcile_pending dev "$RG" >/dev/null 2>&1; rc2=$?
+[ "$rc" = 2 ] && [ "$rc2" != 0 ] && [ -n "$(own pendingMutationId)" ] && result f3-other-configuration-change-stays-unknown PASS || result f3-other-configuration-change-stays-unknown FAIL
+unset NOETVA_OPERATION_ID
+
+# Residual F5: DORMANT with an abandoned (completed) owner keeps auto-restart protection
+trust_a
+ownership_acquire dev STOP >/dev/null; unset NOETVA_OPERATION_ID
+age_ownership
+set_world '.pg["noetva-dev-eus2-pg"]="Ready"'
+python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["dbAutoRestartRiskAt"]="2000-01-01T00:00:00+00:00"; json.dump(d, open(p, "w"))' "$T/noetva-state.json"
+a=$(lc_cli abandoned-action --environment dev --current-row-json "$(lifecycle_row_read dev state)" --ownership-row-json "$(lifecycle_row_read dev ownership)" | jq -r .action)
+lifecycle_release_abandoned dev >/dev/null 2>&1; unset NOETVA_OPERATION_ID
+v=$(lc_cli classify-postgres --environment dev --current-row-json "$(lifecycle_row_read dev state)" --postgres-state Ready | jq -r .result)
+ownership_acquire dev CONTAINMENT >/dev/null && lifecycle_contain dev "$RG" >/dev/null 2>&1
+drop
+[ "$a" = RELEASE_AND_MONITOR ] && [ "$v" = RESTOP ] && [ "$(wpg)" = Stopped ] && [ "$(fld contentFingerprint)" = "$FPA" ] \
+  && result f5-dormant-abandoned-owner-still-restopped PASS || result f5-dormant-abandoned-owner-still-restopped FAIL
 '''
 
 
@@ -819,11 +1039,11 @@ def check_v2_shim_integration():
             check("[SHIM] V2-suite-ran", False, (proc.stdout + proc.stderr)[-800:])
         for name, verdict in found:
             check(f"[SHIM] V2-{name}", verdict == "PASS", verdict)
-        expected = len(set(re.findall(r"result ([a-z0-9-]+) (?:PASS|FAIL)", V2_SCRIPT))) + sum(int(n) for n in re.findall(r"# dynamic-results: (\d+)", V2_SCRIPT))
+        expected = len(set(re.findall(r'result ([a-z0-9-]+) (?:PASS|FAIL|"\$R")', V2_SCRIPT))) + sum(int(n) for n in re.findall(r"# dynamic-results: (\d+)", V2_SCRIPT))
         check("[SHIM] V2-all-scenarios-reported", len(found) == expected, f"{len(found)}/{expected} scenarios reported")
 
 
-ALL = [check_bicep_compiles, check_legacy_invariants, check_drift_corrections, check_triggers, check_mutation_confinement, check_mutation_failure_is_unknown,
+ALL = [check_bicep_compiles, check_legacy_invariants, check_drift_corrections, check_triggers, check_mutation_confinement, check_mutation_failure_is_unknown, check_trusted_fingerprint_writers,
        check_job_start_confinement, check_authority_and_retirements, check_verify_credential_confinement, check_log_hygiene,
        check_workflow_permissions, check_rbac_shape, check_policy_shape, check_db_verify_contract, check_v2_shim_integration]
 

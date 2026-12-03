@@ -22,6 +22,10 @@
 #   V3(11) no row value appears in any evidence or output
 #   V3(12) row-level security on a covered table fails closed
 #          (RLS_COVERAGE_UNPROVEN, no fingerprint) and the case cleans up
+#   V3(13) F9: REAL evidence from before/after a data change, fed to the
+#          lifecycle's persisted Start verification: the mismatch is recorded
+#          as an integrity failure and the trusted fingerprint is preserved;
+#          equal evidence verifies the data chain
 #
 # Every resource is named azco-v3-*; the EXIT trap removes exactly those.
 set -euo pipefail
@@ -177,6 +181,36 @@ check "$( [ "$(table_hmac_of "$BEFORE" azco_v3_probe)" != "$(table_hmac_of "$AFT
   "V3(5) non-key attribute change alters table_hmac and content_fingerprint"
 check "$(j "$AFTER" "sum(1 for t in e['tables'] if t['tableHmac']!=next(b['tableHmac'] for b in json.load(open('$BEFORE'))['tables'] if b['name']==t['name']))==1")" \
   "V3(5) exactly one table_hmac changed"
+
+# ---- V3(13): F9 -- real evidence through the persisted Start verification -----
+f9_record() {  # <trusted-evidence> <observed-evidence>: prints "verdict state trusted-kept observed-recorded verified-op"
+  python3 -I -B - "$1" "$2" "$REPO/infra/azure/lifecycle" <<'PY'
+import contextlib, io, json, sys
+sys.path.insert(0, sys.argv[3])
+from datetime import datetime, timezone
+import lifecycle_cli as cli
+import ownership as own
+trusted, observed = (json.load(open(f)) for f in sys.argv[1:3])
+row = {"state": "STARTING_VERIFYING_DATA", "etag": 'W/"1"', "operationId": "op1",
+       "contentFingerprint": trusted["contentFingerprint"], "schemaFingerprint": trusted["schemaFingerprint"],
+       "fingerprintSpecVersion": trusted["specVersion"], "fingerprintVerifyImage": "azco-v3",
+       "fingerprintServerVersionNum": str(trusted["runtimeMetadata"]["serverVersionNum"])}
+lease = own.acquire(own.Ownership(), operation_id="op1", kind=own.OwnerKind.START, actor="v3", run_id="1", run_attempt="1",
+                    now=datetime.now(timezone.utc))
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    cli.main(["record-start-verification", "--environment", "dev", "--current-row-json", json.dumps(row),
+              "--ownership-row-json", json.dumps(own.to_entity(lease) | {"etag": "o"}), "--evidence-json", json.dumps(observed),
+              "--verify-image", "azco-v3", "--actor", "v3", "--operation-id", "op1", "--fencing-token", "1"])
+out = json.loads(buf.getvalue()); e = out["entity"]
+print(out["verdict"], e["state"], e["contentFingerprint"] == trusted["contentFingerprint"],
+      e.get("integrityObservedContentFingerprint") == observed["contentFingerprint"], e.get("dataVerifiedOperationId"))
+PY
+}
+check "$( [ "$(f9_record "$BEFORE" "$AFTER")" = "DATA_FINGERPRINT_MISMATCH FAILED_START True True None" ] && echo true || echo false)" \
+  "V3(13) real changed data -> integrity failure recorded, trusted fingerprint preserved, no verified chain"
+check "$( [ "$(f9_record "$AFTER" "$AFTER")" = "PASS STARTING_VERIFYING_DATA True False op1" ] && echo true || echo false)" \
+  "V3(13) real unchanged data -> PASS verifies only this operation's data chain"
 
 # ---- V3(6): re-parent and swap ----------------------------------------------
 R0=$(run_verify)
