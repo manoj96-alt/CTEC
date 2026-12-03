@@ -10,16 +10,18 @@ Everything below is a GitHub Actions "Run workflow" click. Only `dev` and `demo`
 
 | I want to... | Workflow | Inputs |
 |---|---|---|
-| See facts / adopt a manually stopped environment / record its first fingerprint / resolve an unknown outcome | `Reconcile Noetva Environment` | `action` = report / adopt-dormant / baseline / reconcile-mutation, plus the exact `confirm` string |
+| See facts / adopt a manually stopped environment / record its first fingerprint / resolve an unknown outcome / release an abandoned ownership on a steady environment | `Reconcile Noetva Environment` | `action` = report / adopt-dormant / baseline / reconcile-mutation / release-abandoned, plus the exact `confirm` string |
 | Start | `Start Noetva Environment` | `environment` (ends awaiting attestation; prints `operationId`) |
 | Declare READY after a real browser login | `Attest Noetva Environment Authentication` | `operation_id`, `ttl_hours`, `confirm=ATTEST-AUTH-<env>-<operationId>` |
-| Stop | `Stop Noetva Environment` | `environment` |
+| Stop (or recover an interrupted Stop) | `Stop Noetva Environment` | `environment`; for recovery also `recover_interrupted=true`, `confirm=RECOVER-STOP-<env>` |
 | Extend / Hold / Status | `Extend…` / `Hold…` / `Check… Status` | as prompted |
 
 **Guarantees enforced in source:**
-- Every Azure change runs under per-environment **ownership** with a write-ahead intent. An unknown outcome blocks everything until reconciled.
+- Every Azure change runs under per-environment **ownership** with a write-ahead intent. Any failed, timed-out or interrupted change is an unknown outcome and blocks everything until reconciled from kind-specific evidence. Nothing is re-issued.
+- Expired ownership is taken over only with proof that the previous run completed and settled.
 - Start refuses unless the read-only **db-verify** content fingerprint equals the recorded one.
-- The restart monitor (every 6 h) posts a per-environment heartbeat and contains abandoned or failed operations.
+- The restart monitor (every 6 h) posts a per-environment heartbeat and contains abandoned Start/Baseline or failed operations. It never stops a READY/IN_USE environment, and never contains an abandoned Stop.
+- Environments not yet adopted use the interim manual procedure in the deployment guide, Part 45a. It is retired at adoption.
 - The nightly sweep calls Stop for expired environments.
 
 **Layout of the AZCO-I1 additions:**

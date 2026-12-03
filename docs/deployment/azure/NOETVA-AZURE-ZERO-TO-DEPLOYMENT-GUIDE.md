@@ -1874,6 +1874,17 @@ Then it:
 
 Any failure records `FAILED_STOP`. Ownership is never force-released over an unresolved intent.
 
+**Interrupted Stop (cancelled run, runner loss) -- governed recovery.** A Stop left in `DRAIN_REQUESTED` or `STOPPING_*` is never taken over because its lease expired. The monitor only alerts. To recover:
+1. If Status shows a pending mutation or `OUTCOME_UNKNOWN`, first run **Reconcile**, `action=reconcile-mutation` (Part 44a). It records `FAILED_STOP`; then run a normal Stop.
+2. Otherwise run **Stop Noetva Environment** with `recover_interrupted=true` and `confirm=RECOVER-STOP-<env>`. It refuses unless:
+   - the state and ownership journal agree (the Stop owner is the operation recorded in the state);
+   - no mutation is unresolved;
+   - the previous Stop's GitHub run is **completed** and 10 minutes have passed;
+   - the actual app and PostgreSQL states are readable.
+3. It then takes over STOP ownership, records `FAILED_STOP`, and continues the safe shutdown:
+   - resources that are already stopped are left alone;
+   - if PostgreSQL was already stopped, it is started again (apps stay stopped) so the fingerprint comes from the live database.
+
 ---
 
 # PART 44 — Automatic shutdown (nightly sweep)
@@ -1890,7 +1901,16 @@ If Status shows `condition=OUTCOME_UNKNOWN` (or a heartbeat alert reports it), *
 - (c) the target is in the same terminal state on two reads at least 5 minutes apart;
 - (d) the activity log shows no unfinished operation on it.
 
-It then records the observed outcome and marks the interrupted operation failed, so a normal Start/Stop can follow.
+It then decides the outcome **for that kind of operation** and never re-issues the mutation:
+- **PostgreSQL / app start or stop:** the observed terminal state (an app `Running` after a start is success).
+- **App / job image update:** the observed image must equal the recorded intended image (`APPLIED`) or the recorded prior image (`NOT_APPLIED`). A terminal provisioning state alone is not enough.
+- **Verification, migration or Golden-restore job start:** the specific recorded execution, or the single execution started since the intent. Any still-active execution keeps the outcome unknown. **Migration and Golden restore are never re-run automatically.**
+
+Only `APPLIED` or `NOT_APPLIED` clears the condition and marks the interrupted operation failed, so a normal Start/Stop can follow. If the evidence stays ambiguous, the environment stays blocked. Then:
+1. Wait for the active execution to end, and re-run Reconcile.
+2. If it still cannot decide, inspect the target's activity log and execution history (read-only), and escalate. **Never** clear the row by hand.
+
+**Abandoned ownership on a READY/IN_USE environment** (e.g. a cancelled deployment). The monitor alerts and **stops nothing**. After confirming that run has completed, run Reconcile with `action=release-abandoned` and `confirm=RELEASE-<env>`. It releases the ownership without changing any Azure resource. Usage, hold and TTL continue to apply.
 
 **Disclosed limitation:** Azure itself does not fence these operations. The protocol relies on run completion, the settle period and observed terminal state.
 
@@ -1900,7 +1920,9 @@ It then records the observed outcome and marks the interrupted operation failed,
 
 **Monitor (SOURCE-PROVEN).** Runs every 6 hours, best-effort. Azure restarts a stopped PostgreSQL server after 7 days.
 - **Re-stop:** the monitor re-stops on the first sighting within 12 hours of that 7-day risk (otherwise on the second sighting), and always for `FAILED_*` states. It does this only under CONTAINMENT ownership, so it can never stop PostgreSQL underneath an active Start, Deploy or Baseline.
-- **Abandoned operations:** it also contains operations abandoned past their deadline.
+- **Abandoned operations:** it contains only an abandoned Start/Baseline/`FAILED_*` operation past its deadline, and only after proving that operation's run completed.
+  - It **never** stops a READY/IN_USE environment because a deployment was abandoned. It alerts, and you use `release-abandoned`.
+  - An abandoned Stop is never contained either: you use the governed Stop recovery (Part 43).
 - **Heartbeat:** each run posts a heartbeat through **this environment's** data collection rule, which stamps the environment itself.
 - **Alerts** email the operator when either:
   - no successful heartbeat arrives for **13 hours**; or
@@ -1923,6 +1945,60 @@ az postgres flexible-server stop -g rg-noetva-<env> -n noetva-<env>-eus2-pg
 ```
 
 The next expected auto-restart after the 2026-12-02 manual stops is around **2026-12-09 07:05 UTC**.
+
+---
+
+# PART 45a — Interim manual Start/Stop for environments NOT yet adopted
+
+This procedure exists only to keep Dev/Demo usable **before** lifecycle adoption (P-1, I2 deployment, RT steps). It is **never** an alternative to the governed workflows once an environment is adopted.
+
+**Step 0 -- verify the adoption state first.** `[AZURE READ-ONLY]`
+- If `NOETVA_LIFECYCLE_STORAGE_ACCOUNT` is not configured for the GitHub environment, the lifecycle is not deployed. The environment is **unadopted**.
+- Otherwise run **Reconcile**, `action=report` (or **Status**). A missing lifecycle row means `UNINITIALIZED`, which is **unadopted**.
+- **If a lifecycle row exists (any state, including `FAILED_*`), STOP. This procedure is retired for that environment:** use Start/Attest/Stop/Reconcile only. Never start or stop an adopted environment by hand, even in an emergency. Use Reconcile and escalate.
+
+**Manual Start (unadopted only).** `[AZURE MUTATION -- operator only]`
+```bash
+az postgres flexible-server start -g rg-noetva-<env> -n noetva-<env>-eus2-pg
+az postgres flexible-server show  -g rg-noetva-<env> -n noetva-<env>-eus2-pg --query state -o tsv   # wait for Ready
+az containerapp start -g rg-noetva-<env> -n noetva-<env>-eus2-backend
+az containerapp start -g rg-noetva-<env> -n noetva-<env>-eus2-frontend
+az containerapp show  -g rg-noetva-<env> -n noetva-<env>-eus2-backend  --query properties.runningStatus -o tsv  # Running
+```
+Order: **PostgreSQL first** (wait for `Ready`), then backend, then frontend.
+
+Then check health and authentication:
+- `https://<backend-fqdn>/health` must return `200`;
+- the frontend URL must return `200`;
+- an unauthenticated `GET https://<backend-fqdn>/api/v1/oqi/command-center` must return **`401`**;
+- a browser login must succeed.
+
+If any check fails, run the manual Stop.
+
+**Manual Stop (unadopted only).** `[AZURE MUTATION -- operator only]`
+```bash
+az containerapp stop -g rg-noetva-<env> -n noetva-<env>-eus2-frontend
+az containerapp stop -g rg-noetva-<env> -n noetva-<env>-eus2-backend
+az postgres flexible-server stop -g rg-noetva-<env> -n noetva-<env>-eus2-pg
+az postgres flexible-server show -g rg-noetva-<env> -n noetva-<env>-eus2-pg --query state -o tsv   # wait for Stopped
+```
+Order: **frontend, then backend, then PostgreSQL**. Confirm `Stopped` for all three.
+
+**Manual cost-protection obligations (no automation protects an unadopted environment):**
+- Stop the environment at the end of every session. There is no TTL, sweep or monitor for it.
+- Run the Part 45 daily PostgreSQL check. Azure restarts a stopped server after **7 days**, and re-stops are your responsibility.
+- Keep the budget forecast alert (H-14) active as the backstop.
+- Record each manual start/stop (time, operator, reason) in your operations log.
+- Remember that dormant cost is "near-zero compute", never "zero".
+
+**Restrictions while unadopted:**
+- **Demo deploy and Golden restore are not available.** Both require a lifecycle row in READY/IN_USE and refuse otherwise. Do **not** reproduce them by hand: no manual `az containerapp update`, no manual migration or golden-restore job start.
+- Never run migrations, seeders, bootstrap or golden restore as part of a manual Start.
+- Do not edit the lifecycle table by hand, and do not create its row manually.
+
+**Retirement.** At adoption (Part 39: `adopt-dormant`, then `baseline`) the environment must be manually **Stopped** (adoption refuses otherwise). From that moment:
+- this procedure is retired for that environment;
+- a manual start/stop of an adopted environment makes the lifecycle row disagree with Azure. The Start fingerprint and the monitor will then refuse, or contain, and the environment needs Reconcile.
 
 ---
 
