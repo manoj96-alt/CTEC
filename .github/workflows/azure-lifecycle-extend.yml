@@ -1,6 +1,7 @@
 name: Extend Noetva Environment
 
-# Noetva I-R2 Section 18: only valid from READY/IN_USE, ETag-safe update.
+# CDD-095: metadata-only TTL extension from READY/IN_USE. No Azure resource is
+# mutated, so no ownership is acquired; the write is ETag-conditional.
 on:
   workflow_dispatch:
     inputs:
@@ -8,7 +9,7 @@ on:
         description: "Environment to extend"
         required: true
         type: choice
-        options: [dev, staging, demo]
+        options: [dev, demo]
       additionalHours:
         description: "Hours to add to the current TTL (1-12)"
         required: true
@@ -25,47 +26,29 @@ permissions:
 
 env:
   NOETVA_LIFECYCLE_ACTOR: ${{ github.actor }}
-  NOETVA_LIFECYCLE_RUN_ID: ${{ github.run_id }}
 
 jobs:
   extend:
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      ADDITIONAL_HOURS: ${{ inputs.additionalHours }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Azure login (lifecycle identity, OIDC federation)
+      - name: Azure login (environment lifecycle identity)
         uses: azure/login@v2
         with:
-          client-id: ${{ vars.NOETVA_LIFECYCLE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      # Noetva R4-I: the new TTL is computed exactly as before (the
-      # controller's extend_ttl() arithmetic is unchanged and not
-      # duplicated here), then durably persisted through
-      # lifecycle_persist_metadata -- Extend is a metadata-only update
-      # (state does not change; there is no "stay in READY" edge in the
-      # FSM), so this does not go through lifecycle_apply_transition.
-      - name: Validate current state permits extension, then extend and persist
-        env:
-          NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      - name: Extend (READY/IN_USE only; bounded; ETag-conditional)
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
-          env="${{ inputs.environment }}"
-          row=$(lifecycle_table_read "$env")
-          state=$(echo "$row" | jq -r '.state // "DORMANT"')
-          if [ "$state" != "READY" ] && [ "$state" != "IN_USE" ]; then
-            echo "::error::Cannot extend from state $state -- only READY/IN_USE may be extended (Noetva I-R2 Section 18)"
-            exit 1
-          fi
-          current_expiry=$(echo "$row" | jq -r '.ttlExpiresAt // empty')
-          if [ -n "$current_expiry" ]; then
-            new_expiry=$(python3 infra/azure/lifecycle/lifecycle_cli.py extend-ttl --current-expiry "$current_expiry" --additional-hours "${{ inputs.additionalHours }}" | jq -r .ttlExpiresAt)
-          else
-            new_expiry=$(python3 infra/azure/lifecycle/lifecycle_cli.py extend-ttl --additional-hours "${{ inputs.additionalHours }}" | jq -r .ttlExpiresAt)
-          fi
-          lifecycle_persist_metadata "$env" "$NOETVA_LIFECYCLE_ACTOR" \
-            --workflow-run-id "$NOETVA_LIFECYCLE_RUN_ID" --ttl-expires-at "$new_expiry"
-          echo "::notice::Extended from $current_expiry to $new_expiry"
+          lifecycle_require_env "$ENV_NAME"
+          lifecycle_metadata "$ENV_NAME" --extend-hours "$ADDITIONAL_HOURS"
+          echo "::notice::TTL extended by ${ADDITIONAL_HOURS}h"

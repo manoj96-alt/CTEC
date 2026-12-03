@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://noetva.ai/azco/recreation-record/v1",
+  "title": "Noetva AZCO protected recreation record (CDD-095 D-02, D-04, section 17)",
+  "description": "Schema ONLY (committed, PUBLIC-SAFE). Instances are OPERATIONALLY-SENSITIVE and live only in the protected blob container recreation-<env> (AZCO-I2); an instance is never committed to this public repository. No property can hold a secret value: secret references carry only a Key Vault reference. x-classification records the CDD-095 section 17 class of each field.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "environment", "capturedAt", "capturedByRunId", "subscriptionIdSha256", "containerApps", "jobs"],
+  "properties": {
+    "schemaVersion": { "const": "1.0", "x-classification": "PUBLIC-SAFE" },
+    "environment": { "enum": ["dev", "demo"], "x-classification": "PUBLIC-SAFE" },
+    "capturedAt": { "type": "string", "format": "date-time", "x-classification": "PUBLIC-SAFE" },
+    "capturedByRunId": { "type": "string", "x-classification": "PUBLIC-SAFE" },
+    "subscriptionIdSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$", "x-classification": "PUBLIC-SAFE (hash only; the ID itself is OPERATIONALLY-SENSITIVE)" },
+    "containerApps": { "type": "array", "items": { "$ref": "#/$defs/workload" } },
+    "jobs": { "type": "array", "items": { "$ref": "#/$defs/workload" } }
+  },
+  "$defs": {
+    "workload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "image"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^noetva-(dev|demo)-eus2-[a-z-]+$", "x-classification": "PUBLIC-SAFE" },
+        "image": { "type": "string", "pattern": "^[a-z0-9.]+\\.azurecr\\.io/[a-z0-9/_-]+@sha256:[a-f0-9]{64}$", "x-classification": "OPERATIONALLY-SENSITIVE" },
+        "command": { "type": ["array", "null"], "items": { "type": "string" }, "x-classification": "PUBLIC-SAFE" },
+        "plainEnv": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name", "value"],
+            "properties": { "name": { "type": "string" }, "value": { "type": "string" } }
+          },
+          "x-classification": "OPERATIONALLY-SENSITIVE (may contain issuer/audience identifiers; never credentials)"
+        },
+        "secretRefs": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name", "envName", "keyVaultUrl", "identityId"],
+            "properties": {
+              "name": { "type": "string" },
+              "envName": { "type": "string" },
+              "keyVaultUrl": { "type": "string", "pattern": "^https://[a-z0-9-]+\\.vault\\.azure\\.net/secrets/[A-Za-z0-9-]+$" },
+              "identityId": { "type": "string" }
+            }
+          },
+          "x-classification": "OPERATIONALLY-SENSITIVE (references only; a secret VALUE is structurally unrepresentable)"
+        },
+        "customDomains": { "type": "array", "items": { "type": "string" }, "x-classification": "PUBLIC-SAFE" }
+      }
+    }
+  }
+}

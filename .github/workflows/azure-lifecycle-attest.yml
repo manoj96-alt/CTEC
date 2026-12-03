@@ -1,0 +1,87 @@
+name: Attest Noetva Environment Authentication
+
+# CDD-095 H-3: an operator performs a real browser login against the started
+# environment and then dispatches this workflow. It continues THE SAME START
+# operation (same operationId, newer fencing token), independently re-checks
+# health/frontend/401, and declares READY only if every READY-contract input
+# holds -- including the db-verify execution and fingerprint equality that the
+# Start run itself recorded for this operation. No user credential exists
+# anywhere in this workflow; self-approval is not independent review (H-7).
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environment"
+        required: true
+        type: choice
+        options: [dev, demo]
+      operation_id:
+        description: "operationId printed by the Start run"
+        required: true
+        type: string
+      ttl_hours:
+        description: "Hours until automatic return to DORMANT (1-12)"
+        required: true
+        type: number
+        default: 4
+      confirm:
+        description: "Type ATTEST-AUTH-<environment>-<operation_id> to attest a successful authenticated browser session"
+        required: true
+        type: string
+
+concurrency:
+  group: lifecycle-${{ inputs.environment }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  NOETVA_LIFECYCLE_ACTOR: ${{ github.actor }}
+
+jobs:
+  attest:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      OP_ID: ${{ inputs.operation_id }}
+      CONFIRM: ${{ inputs.confirm }}
+      TTL_HOURS: ${{ inputs.ttl_hours }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login (environment lifecycle identity)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Continue the START operation, re-verify, evaluate the READY contract
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          lifecycle_require_env "$ENV_NAME"
+          [ "$CONFIRM" = "ATTEST-AUTH-${ENV_NAME}-${OP_ID}" ] || { echo "::error::confirmation string does not match"; exit 1; }
+          [ "$(lifecycle_state_of "$ENV_NAME")" = "START_AWAITING_AUTH_ATTESTATION" ] || { echo "::error::environment is not awaiting attestation"; exit 1; }
+          lifecycle_export NOETVA_OPERATION_KIND START
+          ownership_continue "$ENV_NAME" "$OP_ID"
+          backend=$(az containerapp show -g "$RG" -n "noetva-${ENV_NAME}-eus2-backend" --query properties.configuration.ingress.fqdn -o tsv)
+          frontend=$(az containerapp show -g "$RG" -n "noetva-${ENV_NAME}-eus2-frontend" --query properties.configuration.ingress.fqdn -o tsv)
+          b=$([ "$(http_status "https://$backend/health")" = "200" ] && echo true || echo false)
+          f=$([ "$(http_status "https://$frontend/")" = "200" ] && echo true || echo false)
+          u=$([ "$(http_status "https://$backend/api/v1/oqi/command-center")" = "401" ] && echo true || echo false)
+          ownrow=$(lifecycle_row_read "$ENV_NAME" ownership)
+          o=$(lc_cli ownership validate --ownership-row-json "$ownrow" --operation-id "$OP_ID" --fencing-token "$NOETVA_FENCING_TOKEN" >/dev/null && echo true || echo false)
+          row=$(lifecycle_row_read "$ENV_NAME" state)
+          evidence=$(printf '{"backendHealthOk":%s,"frontendOk":%s,"unauthenticatedRequestRejected":%s,"operatorAttestedAuthentication":true,"ownershipValid":%s}' "$b" "$f" "$u" "$o")
+          lc_cli evaluate-ready --environment "$ENV_NAME" --current-row-json "$row" --operation-id "$OP_ID" --evidence-json "$evidence" >/dev/null \
+            || { echo "::error::READY contract not satisfied: $(lc_cli evaluate-ready --environment "$ENV_NAME" --current-row-json "$row" --operation-id "$OP_ID" --evidence-json "$evidence" | jq -r .error)"; exit 1; }
+          expiry=$(lc_cli compute-ttl-expiry --ttl-hours "$TTL_HOURS" | jq -r .ttlExpiresAt)
+          lifecycle_transition "$ENV_NAME" READY --ttl-expires-at "$expiry"
+          ownership_release "$ENV_NAME"
+          echo "::notice::READY (operator-attested, self-approved -- not independent review). Expires $expiry."

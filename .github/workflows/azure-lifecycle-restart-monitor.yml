@@ -1,110 +1,140 @@
 name: Noetva PostgreSQL Restart Monitor
 
-# Noetva G-R2 Section J (mandatory, per its own framing): Azure Database
-# for PostgreSQL Flexible Server automatically restarts a stopped server
-# after 7 days -- directly quoted from current Microsoft documentation
-# during that phase. This workflow detects DORMANT-but-Ready and safely
-# re-stops it, while tolerating the separately-documented transient
-# monthly-maintenance restart (Noetva G-R2 Section AR / I-R2 Section 16)
-# via bounded recheck logic rather than alarming on first sighting.
+# CDD-095 L-15 / A-04 / A-10 / s.16. Every 6 hours (best-effort):
+#   * classify PostgreSQL against the lifecycle state (first-sighting re-stop
+#     within 12 h of the 7-day auto-restart risk; FAILED_* contained);
+#   * post a heartbeat through THIS environment's DCR (the DCR stamps the
+#     environment; a missing heartbeat for 13 h raises an Azure Monitor alert);
+#   * re-stop/contain ONLY under CONTAINMENT ownership -- impossible while a
+#     Start/Deploy/Baseline owns the environment or any intent is unresolved.
+# Read-only steps never take ownership and never write the state row while
+# another operation holds ownership.
 on:
   workflow_dispatch: {}
   schedule:
-    # Daily -- comfortably inside the 7-day window even if one run is
-    # delayed or skipped (GitHub schedule timing is best-effort).
-    - cron: "30 8 * * *"
+    - cron: "30 */6 * * *"
 
 permissions:
   id-token: write
   contents: read
+  actions: read   # read-only: proves an abandoned owner's run completed before any takeover (F4/F5)
 
 env:
   NOETVA_LIFECYCLE_ACTOR: ${{ github.actor }}
-  NOETVA_LIFECYCLE_RUN_ID: ${{ github.run_id }}
 
 jobs:
   monitor:
     strategy:
       matrix:
-        environment: [dev, staging, demo]
+        environment: [dev, demo]
       fail-fast: false
     concurrency:
-      group: lifecycle-${{ matrix.environment }}
+      group: lifecycle-sched-${{ matrix.environment }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
-    # Noetva R4-I (D2): job-level GitHub Environment binding -- see the
-    # identical note in azure-lifecycle-nightly-sweep.yml.
     environment: ${{ matrix.environment }}
+    env:
+      ENV_NAME: ${{ matrix.environment }}
+      RG: rg-noetva-${{ matrix.environment }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      NOETVA_HEARTBEAT_INGEST_URL: ${{ secrets.NOETVA_HEARTBEAT_INGEST_URL }}
+      CONFIGURED: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID != '' }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Azure login (lifecycle identity, OIDC federation)
+      - name: Skip unconfigured environment
+        id: cfg
+        run: |
+          if [ "$CONFIGURED" != "true" ]; then echo "::notice::$ENV_NAME lifecycle not configured yet (operator-managed under H-2); skipping"; echo "run=false" >> "$GITHUB_OUTPUT"; else echo "run=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Azure login (environment lifecycle identity)
+        if: steps.cfg.outputs.run == 'true'
         uses: azure/login@v2
         with:
-          client-id: ${{ vars.NOETVA_LIFECYCLE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      # Noetva R4-I (D1): the bounded-recheck classification result is now
-      # persisted into lastError via lifecycle_persist_metadata after
-      # every run -- previously computed and logged only, so
-      # `prior_suspected` below could never observe a real prior run and
-      # the classifier could never progress past
-      # TRANSIENT_MAINTENANCE_SUSPECTED (R4-DRG Section T). state itself
-      # is never written here (that stays DORMANT, unchanged by this
-      # workflow, unless a genuine restart-monitor-driven Stop is
-      # implemented as its own future phase).
-      - name: Classify current Postgres state against lifecycle state
-        env:
-          NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      - name: Classify, heartbeat, contain under ownership
+        if: steps.cfg.outputs.run == 'true'
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
-          env="${{ matrix.environment }}"
-          rg="rg-noetva-${env}"
-          server="noetva-${env}-eus2-pg"
-
-          row=$(lifecycle_table_read "$env")
-          state=$(echo "$row" | jq -r '.state // "DORMANT"')
-          pg_state=$(postgres_state "$rg" "$server")
-          ready=false
-          [ "$pg_state" = "Ready" ] && ready=true
-
-          # Bounded recheck: the table row records whether a PRIOR run
-          # already flagged this as suspected-transient-maintenance and,
-          # if so, whether Postgres was found Stopped again on this run.
-          prior_suspected=$(echo "$row" | jq -r '.lastError // empty' | grep -q "TRANSIENT_MAINTENANCE_SUSPECTED" && echo true || echo false)
-          recheck_arg=()
-          if [ "$prior_suspected" = "true" ]; then
-            if [ "$ready" = "false" ]; then
-              recheck_arg=(--recheck-passed true)
-            else
-              recheck_arg=(--recheck-passed false)
-            fi
+          server="noetva-${ENV_NAME}-eus2-pg"
+          row=$(lifecycle_row_read "$ENV_NAME" state)
+          ownrow=$(lifecycle_row_read "$ENV_NAME" ownership)
+          own=$(lc_cli ownership status --ownership-row-json "$ownrow")
+          condition=$(lc_json "$own" "d['condition']")
+          pg=$(postgres_state "$RG" "$server" 2>/dev/null || echo "ERROR")
+          if [ "$row" = "{}" ]; then
+            heartbeat_post REFUSED "$pg" UNINITIALIZED "$condition" || true
+            echo "::error::$ENV_NAME has no lifecycle row (UNINITIALIZED): run reconcile/adopt"; exit 1
           fi
-
-          result=$(python3 infra/azure/lifecycle/lifecycle_cli.py classify-postgres-state \
-            --lifecycle-state "$state" --postgres-reports-ready "$ready" "${recheck_arg[@]}" | jq -r .result)
-          echo "classification: $result"
-
-          case "$result" in
+          state=$(lc_json "$row" "d['state']")
+          verdict=$(lc_cli classify-postgres --environment "$ENV_NAME" --current-row-json "$row" --postgres-state "$pg" | jq -r .result)
+          echo "state=$state postgres=$pg verdict=$verdict ownershipCondition=$condition"
+          if [ "$(lc_json "$own" "d['unknownAlertDue']")" = "True" ]; then
+            heartbeat_post REFUSED "$pg" "$state" "$condition" || true
+            echo "::error::OUTCOME_UNKNOWN for more than 2 h: run RECONCILE_MUTATION"; exit 1
+          fi
+          held=$(lc_json "$own" "d['held']")
+          # F5: abandoned operations. Containment applies ONLY to a non-steady
+          # Start/Baseline/failed state; a READY/IN_USE environment is never
+          # stopped because an operation (e.g. a deployment) was abandoned, and an
+          # abandoned Stop is recovered by the Stop workflow. Taking over requires
+          # proof the abandoned run completed (enforced by ownership_acquire).
+          abandoned=$(lc_cli abandoned-action --environment "$ENV_NAME" --current-row-json "$row" --ownership-row-json "$ownrow" | jq -r .action)
+          case "$abandoned" in
+            NONE) ;;
+            RELEASE_AND_MONITOR)
+              # The operation reached DORMANT and only its release was lost:
+              # release it (run proven completed, no intent, no resource change)
+              # so the auto-restart protection below keeps working (F5).
+              if ! lifecycle_release_abandoned "$ENV_NAME"; then
+                heartbeat_post REFUSED "$pg" "$state" "$condition" || true
+                echo "::error::abandoned ownership on DORMANT $ENV_NAME could not be released (its run is not proven completed)"; exit 1
+              fi
+              held=False ;;
+            CONTAIN)
+              if ! ownership_acquire "$ENV_NAME" CONTAINMENT; then
+                heartbeat_post REFUSED "$pg" "$state" "$condition" || true
+                echo "::error::abandoned $state operation could not be contained (its run is not proven completed, or an intent is unresolved)"; exit 1
+              fi
+              lifecycle_contain "$ENV_NAME" "$RG" || exit 1
+              lifecycle_fail_current_operation "$ENV_NAME" "operation deadline passed; contained by restart monitor"
+              lifecycle_metadata "$ENV_NAME" --pg-restopped --pg-monitor-state ""
+              ownership_release "$ENV_NAME"
+              heartbeat_post ACTION_TAKEN Stopped "$state" CLEAR
+              echo "::warning::abandoned $state operation contained (apps and PostgreSQL stopped)"; exit 0 ;;
+            ALERT_STEADY_ENVIRONMENT)
+              heartbeat_post REFUSED "$pg" "$state" "$condition" || true
+              echo "::error::$ENV_NAME is $state with an abandoned operation's ownership: nothing was stopped. Run Reconcile (action=release-abandoned) after confirming its run completed."; exit 1 ;;
+            ALERT_STOP_RECOVERY)
+              heartbeat_post REFUSED "$pg" "$state" "$condition" || true
+              echo "::error::$ENV_NAME has an abandoned Stop in $state: run Stop with recover_interrupted=true."; exit 1 ;;
+            *)
+              heartbeat_post REFUSED "$pg" "$state" "$condition" || true
+              echo "::error::$ENV_NAME has an abandoned operation with an unresolved mutation: run Reconcile (action=reconcile-mutation)."; exit 1 ;;
+          esac
+          case "$verdict" in
             OK)
-              echo "Nothing to do."
-              lifecycle_persist_metadata "$env" "$NOETVA_LIFECYCLE_ACTOR" \
-                --workflow-run-id "$NOETVA_LIFECYCLE_RUN_ID" --last-error ""
-              ;;
+              if [ "$held" = "False" ] && [ "$(lc_json "$row" "d.get('pgMonitorState') or ''")" != "" ]; then lifecycle_metadata "$ENV_NAME" --pg-monitor-state ""; fi
+              heartbeat_post OK "$pg" "$state" "$condition" ;;
             TRANSIENT_MAINTENANCE_SUSPECTED)
-              echo "::notice::$env: Postgres unexpectedly Ready while DORMANT -- treating as possible monthly-maintenance blip, will recheck on the next scheduled run before alarming."
-              lifecycle_persist_metadata "$env" "$NOETVA_LIFECYCLE_ACTOR" \
-                --workflow-run-id "$NOETVA_LIFECYCLE_RUN_ID" --last-error "TRANSIENT_MAINTENANCE_SUSPECTED"
-              ;;
-            UNEXPECTED_RESTART)
-              echo "::warning::$env: sustained DORMANT+Ready -- Azure's 7-day auto-restart (or an unexplained restart). Safely re-stopping."
-              deployment_in_progress_for_environment "$env" && { echo "::error::A deployment is in progress -- refusing to re-stop, will retry next run."; exit 0; }
-              postgres_stop "$rg" "$server"
-              lifecycle_persist_metadata "$env" "$NOETVA_LIFECYCLE_ACTOR" \
-                --workflow-run-id "$NOETVA_LIFECYCLE_RUN_ID" \
-                --last-error "UNEXPECTED_RESTART: re-stopped at $(date -u --iso-8601=seconds)"
-              echo "::notice::Anomaly recorded: unexpected restart, re-stopped at $(date -u --iso-8601=seconds)."
-              ;;
+              [ "$held" = "False" ] && lifecycle_metadata "$ENV_NAME" --pg-monitor-state TRANSIENT_MAINTENANCE_SUSPECTED
+              heartbeat_post OK "$pg" "$state" "$condition" ;;
+            RESTOP)
+              if ! ownership_acquire "$ENV_NAME" CONTAINMENT; then
+                heartbeat_post REFUSED "$pg" "$state" "$condition" || true
+                echo "::warning::containment refused (another operation owns $ENV_NAME or an intent is unresolved)"; exit 0
+              fi
+              lifecycle_contain "$ENV_NAME" "$RG" || exit 1
+              lifecycle_metadata "$ENV_NAME" --pg-restopped --pg-monitor-state ""
+              ownership_release "$ENV_NAME"
+              heartbeat_post ACTION_TAKEN Stopped "$state" CLEAR
+              echo "::notice::PostgreSQL re-stopped under CONTAINMENT ownership" ;;
+            *)
+              heartbeat_post REFUSED "$pg" "$state" "$condition" || true
+              echo "::error::PostgreSQL state could not be determined"; exit 1 ;;
           esac

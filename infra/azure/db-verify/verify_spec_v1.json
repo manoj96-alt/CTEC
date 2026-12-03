@@ -1,0 +1,40 @@
+{
+  "specVersion": "noetva-azco-fingerprint-v1",
+  "authority": "CDD-095 section 13.3 (as corrected by 5c30bad: duplicate-preserving digest lists)",
+  "schema": "public",
+  "rowCeilingPerTable": 5000000,
+  "supportedBaseTypes": [
+    "int2", "int4", "int8", "numeric", "float4", "float8", "bool",
+    "text", "varchar", "bpchar", "name", "uuid",
+    "date", "time", "timetz", "timestamp", "timestamptz", "interval",
+    "bytea", "json", "jsonb"
+  ],
+  "criticalTables": [
+    "field_value_evidence",
+    "quality_rules",
+    "quality_findings",
+    "comparison_subject_correspondences",
+    "comparison_subject_correspondence_members",
+    "oqi_remediation_cases",
+    "oqi_remediation_authorizations",
+    "ontology_impact_evaluations",
+    "current_ontology_impacts",
+    "blueprints",
+    "business_rule_findings"
+  ],
+  "platformSessionUserAllowlist": [],
+  "encoding": {
+    "field": "type_tag (1 byte ASCII) || u64be(len(payload)) || payload; SQL NULL is tag '0' with no length and no payload",
+    "row": "concatenation of fields in attnum order; array columns also carry array_dims text inside their payload",
+    "rowDigest": "SHA-256(row bytes); in memory only",
+    "sortedList": "bytewise-ascending list of raw 32-byte digests, one element per input item INCLUDING DUPLICATES, encoded as the plain concatenation of the fixed-width digests; deduplication and set semantics are prohibited",
+    "lengthPrefixedString": "u32be(len(utf8)) || utf8",
+    "tableHmac": "HMAC-SHA256(K, lp(specVersion) || lp(schema.table) || u64be(rowCount) || sortedList(rowDigests))",
+    "fkElement": "SHA-256(lp(childIdentity) || lp(fkValueTuple)); childIdentity = 'K' || PK field bytes, or 'R' || rowDigest when the child has no primary key",
+    "fkHmac": "HMAC-SHA256(K, lp(schema.table.constraint) || sortedList(fkElements))  -- one element per child row",
+    "relationshipDigest": "HMAC-SHA256(K, sortedList(fkHmacs))  -- one element per FK constraint",
+    "concatenation": "the frozen '||' operator is realised as lp() for strings and u64be for integers; no other prefixes are added",
+    "contentFingerprint": "HMAC-SHA256(K, canonical JSON {specVersion, alembicHead, relationshipDigest, tables:[{name,rowCount,tableHmac}] sorted by name})",
+    "schemaFingerprint": "HMAC-SHA256(K, canonical JSON of columns, constraints, partition tree and RLS flags, each list sorted)"
+  }
+}

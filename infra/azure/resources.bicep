@@ -107,6 +107,14 @@ param dbBootstrapMigratePassword string = ''
 @description('CDD-087: false (default, safe) = do not deploy the Golden Demo restore Container Apps Job; true = deploy it. Gated entirely independently of deployApplicationTier, mirroring deployDbBootstrapJob\'s own precedent -- restore must be invokable even when the backend/frontend Container Apps are scaled to zero replicas. Never appears in a normal deployment unless explicitly enabled.')
 param deployGoldenRestoreJob bool = false
 
+@description('CDD-095 D-01: Container Apps Environment workload profiles (live parity: Consumption only).')
+param containerAppsWorkloadProfiles array = [
+  {
+    name: 'Consumption'
+    workloadProfileType: 'Consumption'
+  }
+]
+
 @description('Whether to provision a NAT Gateway for deterministic egress (required staging/prod, optional dev)')
 param enableNatGateway bool = true
 
@@ -250,6 +258,7 @@ module containerAppsEnvironment 'modules/container-apps-environment.bicep' = {
     logAnalyticsWorkspaceId: monitoringBootstrap.outputs.logAnalyticsWorkspaceId
     logAnalyticsCustomerId: monitoringBootstrap.outputs.logAnalyticsCustomerId
     logAnalyticsSharedKey: monitoringBootstrap.outputs.logAnalyticsSharedKey
+    workloadProfiles: containerAppsWorkloadProfiles
   }
 }
 

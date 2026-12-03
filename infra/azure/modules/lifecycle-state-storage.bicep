@@ -1,60 +1,124 @@
-// Durable lifecycle state, deliberately NOT in PostgreSQL (Noetva G-R2
-// Section 16 / I-R2 Section 9): the controller must be able to know
-// "DATABASE IS STOPPED" while PostgreSQL itself is unreachable. One Storage
-// Account + one Table, shared across this subscription's non-production
-// environments (negligible cost, one row per environment — see
-// lifecycle_controller.py's LifecycleRow for the exact schema). Table
-// entity ETags provide optimistic-concurrency layer 2 (GitHub Actions
-// `concurrency:` groups are layer 1, applied in the workflow YAML, not
-// here).
-metadata description = 'Lifecycle state Storage Table for Noetva environment automation'
+// Durable lifecycle state and verification evidence (CDD-095 sections 10.1,
+// 10.2; B-02). One storage account, but strictly per-environment objects:
+//   table     noetvalifecycle<env>        state + ownership rows
+//   container verify-evidence-<env>       db-verify evidence (version-level
+//                                         immutability, UNLOCKED until the
+//                                         separately authorized CP-LOCK, H-16)
+// Every data-plane role is assigned at the exact table/container scope, so a
+// Dev identity has no data access to Demo state or evidence. Shared-key
+// access is disabled: only Entra (RBAC) data access is possible.
+metadata description = 'AZCO lifecycle state tables and evidence containers with per-environment RBAC'
 
-@description('Naming prefix, e.g. noetva-lifecycle-eus2 (storage account names must be globally unique, lowercase alphanumeric only)')
 param namePrefix string
-
-@description('Azure region')
 param location string
-
-@description('Resource tags')
 param tags object
-
-@description('Log Analytics workspace resource ID for diagnostic settings')
 param logAnalyticsWorkspaceId string
 
-// The linter's BCP334 (min-length-3) warning on this line is a known,
-// harmless false positive: the literal prefix "noetva" + suffix "lcst" is
-// always >= 10 characters regardless of `namePrefix`'s content, but
-// Bicep's static analysis cannot prove that through a replace()/take()
-// chain. Accepted and documented, not fixable, matching R1's own
-// precedent of one accepted, explained compiler warning.
+@description('Per environment: {env, lifecyclePrincipalId, verifyExecPrincipalId, cicdPrincipalId, dbverifyPrincipalId}')
+param environmentPrincipals array
+
+param tableWriterRoleId string
+param evidenceReaderRoleId string
+param evidenceCreatorRoleId string
+
+@description('Evidence retention under version-level immutability (days)')
+param evidenceRetentionDays int = 90
+
 var storageAccountName = take(replace('noetva${namePrefix}lcst', '-', ''), 24)
 
-resource storageAccount 'Microsoft.Storage/storageAccounts@2023-01-01' = {
+resource storageAccount 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   name: storageAccountName
   location: location
   tags: tags
-  sku: {
-    name: 'Standard_LRS'
-  }
+  sku: { name: 'Standard_LRS' }
   kind: 'StorageV2'
   properties: {
     minimumTlsVersion: 'TLS1_2'
     allowBlobPublicAccess: false
+    allowSharedKeyAccess: false
+    defaultToOAuthAuthentication: true
     supportsHttpsTrafficOnly: true
     publicNetworkAccess: 'Enabled'
     accessTier: 'Hot'
+    immutableStorageWithVersioning: { enabled: true }
   }
 }
 
-resource tableService 'Microsoft.Storage/storageAccounts/tableServices@2023-01-01' = {
+resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
+  parent: storageAccount
+  name: 'default'
+  properties: {
+    isVersioningEnabled: true
+  }
+}
+
+resource tableService 'Microsoft.Storage/storageAccounts/tableServices@2023-05-01' = {
   parent: storageAccount
   name: 'default'
 }
 
-resource lifecycleTable 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-01-01' = {
+resource tables 'Microsoft.Storage/storageAccounts/tableServices/tables@2023-05-01' = [for p in environmentPrincipals: {
   parent: tableService
-  name: 'noetvalifecyclestate'
-}
+  name: 'noetvalifecycle${p.env}'
+}]
+
+resource evidenceContainers 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = [for p in environmentPrincipals: {
+  parent: blobService
+  name: 'verify-evidence-${p.env}'
+  properties: {
+    publicAccess: 'None'
+    immutableStorageWithVersioning: { enabled: true }
+  }
+}]
+
+// Unlocked time-based retention; locking is CP-LOCK (H-16), never here.
+resource evidenceRetention 'Microsoft.Storage/storageAccounts/blobServices/containers/immutabilityPolicies@2023-05-01' = [for (p, i) in environmentPrincipals: {
+  parent: evidenceContainers[i]
+  name: 'default'
+  properties: {
+    immutabilityPeriodSinceCreationInDays: evidenceRetentionDays
+    allowProtectedAppendWrites: false
+  }
+}]
+
+// ---- per-environment data-plane RBAC at exact object scope ---------------
+
+resource tableLifecycle 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (p, i) in environmentPrincipals: {
+  scope: tables[i]
+  name: guid(tables[i].id, p.lifecyclePrincipalId, tableWriterRoleId)
+  properties: { roleDefinitionId: tableWriterRoleId, principalId: p.lifecyclePrincipalId, principalType: 'ServicePrincipal' }
+}]
+
+resource tableVerifyExec 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (p, i) in environmentPrincipals: {
+  scope: tables[i]
+  name: guid(tables[i].id, p.verifyExecPrincipalId, tableWriterRoleId)
+  properties: { roleDefinitionId: tableWriterRoleId, principalId: p.verifyExecPrincipalId, principalType: 'ServicePrincipal' }
+}]
+
+// The existing deployment identity may only take DEPLOY ownership (s.12.6).
+resource tableCicd 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (p, i) in environmentPrincipals: {
+  scope: tables[i]
+  name: guid(tables[i].id, p.cicdPrincipalId, tableWriterRoleId)
+  properties: { roleDefinitionId: tableWriterRoleId, principalId: p.cicdPrincipalId, principalType: 'ServicePrincipal' }
+}]
+
+resource evidenceCreator 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (p, i) in environmentPrincipals: {
+  scope: evidenceContainers[i]
+  name: guid(evidenceContainers[i].id, p.dbverifyPrincipalId, evidenceCreatorRoleId)
+  properties: { roleDefinitionId: evidenceCreatorRoleId, principalId: p.dbverifyPrincipalId, principalType: 'ServicePrincipal' }
+}]
+
+resource evidenceReaderLifecycle 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (p, i) in environmentPrincipals: {
+  scope: evidenceContainers[i]
+  name: guid(evidenceContainers[i].id, p.lifecyclePrincipalId, evidenceReaderRoleId)
+  properties: { roleDefinitionId: evidenceReaderRoleId, principalId: p.lifecyclePrincipalId, principalType: 'ServicePrincipal' }
+}]
+
+resource evidenceReaderVerifyExec 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (p, i) in environmentPrincipals: {
+  scope: evidenceContainers[i]
+  name: guid(evidenceContainers[i].id, p.verifyExecPrincipalId, evidenceReaderRoleId)
+  properties: { roleDefinitionId: evidenceReaderRoleId, principalId: p.verifyExecPrincipalId, principalType: 'ServicePrincipal' }
+}]
 
 resource diagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
   scope: storageAccount
@@ -62,15 +126,12 @@ resource diagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' 
   properties: {
     workspaceId: logAnalyticsWorkspaceId
     metrics: [
-      {
-        category: 'Transaction'
-        enabled: true
-      }
+      { category: 'Transaction', enabled: true }
     ]
   }
 }
 
-output storageAccountId string = storageAccount.id
 output storageAccountName string = storageAccount.name
-output tableName string = lifecycleTable.name
-output tableEndpoint string = storageAccount.properties.primaryEndpoints.table
+output blobEndpoint string = storageAccount.properties.primaryEndpoints.blob
+output tableNames array = [for (p, i) in environmentPrincipals: tables[i].name]
+output evidenceContainerNames array = [for (p, i) in environmentPrincipals: evidenceContainers[i].name]

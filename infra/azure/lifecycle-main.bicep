@@ -1,46 +1,39 @@
-// Separate subscription-scoped entry point for Noetva's SHARED lifecycle
-// control-plane resources (Noetva I-R2 Section 9/11): the lifecycle state
-// Storage Table and the lifecycle automation identity are used ACROSS
-// dev/staging/demo collectively, not duplicated per-environment inside
-// each environment's own resource group. Deliberately does NOT modify
-// R1's main.bicep/resources.bicep -- this is a new, additive composition
-// root, exactly matching the "preserve R1, extend don't regenerate"
-// instruction.
+// AZCO lifecycle control plane (CDD-095 AZCO-I1; deployed at I1-RT RT-2 under
+// a separate CP authorization -- never by this source change). Subscription
+// scope, additive: it does not modify main.bicep/resources.bicep resources.
+//
+// For each environment in `environments` (default: dev ONLY; demo requires its
+// own later authorization; staging/prod are rejected):
+//   * id-lifecycle-<env>, id-verify-exec-<env> (rg-noetva-lifecycle) and
+//     id-dbverify-<env> (environment RG), each federated/assigned per env;
+//   * table noetvalifecycle<env> and container verify-evidence-<env> with
+//     exact-object RBAC (B-02);
+//   * heartbeat DCR + alerts (s.16).
+// The verify-job Deny policy (verify-job-policy.bicep, RT-5a) and the job
+// itself (db-verify-deploy.bicep, RT-5b) are deployed separately because they
+// pin the verify image digest, which exists only after the image push.
 targetScope = 'subscription'
 
-metadata description = 'Noetva lifecycle control-plane -- shared state storage and automation identity'
+metadata description = 'AZCO lifecycle control plane -- per-environment state, identities, evidence and heartbeat'
 
-@description('Azure region')
 param location string = 'eastus2'
-
-@description('Naming prefix for lifecycle control-plane resources, e.g. noetva-lifecycle-eus2')
 param namePrefix string = 'noetva-lifecycle-eus2'
-
-@description('GitHub repository in owner/repo form')
 param githubRepository string
 
-@description('GitHub Actions environment names federated to the shared lifecycle identity -- Noetva R4-DRG D2: one credential per name is created (modules/lifecycle-identity.bicep), matching every lifecycle workflow own per-environment job binding. Frozen default is exactly the three lifecycle-managed environments -- never a single shared name (that subject matches no real workflow run), never including production.')
-param githubEnvironmentNames array = [
-  'dev'
-  'staging'
-  'demo'
-]
+@description('Lifecycle-managed environments to provision. Subset of dev, demo. Dev-only at I1-RT.')
+param environments array = ['dev']
 
-@description('Log Analytics workspace resource ID to send lifecycle storage diagnostics to. If empty, an environment-specific workspace ID must be supplied at deploy time -- lifecycle automation spans environments and does not own its own Log Analytics workspace by design.')
-param logAnalyticsWorkspaceId string
+@description('Operator alert recipient (OPERATIONALLY-SENSITIVE; supplied at deploy time)')
+param alertEmail string
 
-@description('Resource group names of the already-deployed, lifecycle-managed environments the lifecycle identity needs its custom role assigned in. DEPLOYMENT ORDER DEPENDENCY, disclosed not hidden: these resource groups (created by R1s main.bicep for dev/staging/demo) must already exist before this template is deployed -- role assignments below target them by name via cross-resource-group module scope, which requires the target to already exist.')
-param managedEnvironmentResourceGroupNames array = [
-  'rg-noetva-dev'
-  'rg-noetva-staging'
-  'rg-noetva-demo'
-]
+var invalid = filter(environments, e => !contains(['dev', 'demo'], e))
+var assertOnlyDevDemo = empty(invalid) ? true : fail('only dev and demo are within AZCO authority')
 
 var tags = {
   environment: 'lifecycle'
   application: 'noetva'
   'managed-by': 'bicep'
-  purpose: 'cost-lifecycle-automation'
+  purpose: 'azco-lifecycle-control-plane'
   'customer-facing': 'false'
 }
 
@@ -50,43 +43,107 @@ resource rg 'Microsoft.Resources/resourceGroups@2023-07-01' = {
   tags: tags
 }
 
-module storage 'modules/lifecycle-state-storage.bicep' = {
-  name: 'lifecycle-state-storage'
-  scope: rg
-  params: {
-    namePrefix: namePrefix
-    location: location
-    tags: tags
-    logAnalyticsWorkspaceId: logAnalyticsWorkspaceId
-  }
-}
-
 module identity 'modules/lifecycle-identity.bicep' = {
-  name: 'lifecycle-identity'
+  name: 'azco-lifecycle-identity'
   scope: rg
   params: {
     namePrefix: namePrefix
     location: location
     tags: tags
     githubRepository: githubRepository
-    githubEnvironmentNames: githubEnvironmentNames
+    environments: environments
   }
 }
 
-// Assign the least-privilege custom role to the lifecycle identity, scoped
-// to each non-production environment resource group individually -- never
-// subscription-wide (Noetva I-R2 Section 11).
-module roleAssignments 'modules/lifecycle-role-assignment.bicep' = [for rgName in managedEnvironmentResourceGroupNames: {
-  name: 'lifecycle-role-assignment-${rgName}'
-  scope: resourceGroup(rgName)
+module verifyExec 'modules/verify-exec-identity.bicep' = {
+  name: 'azco-verify-exec-identity'
+  scope: rg
   params: {
-    principalId: identity.outputs.lifecycleIdentityPrincipalId
-    roleDefinitionId: identity.outputs.lifecycleRoleId
+    namePrefix: namePrefix
+    location: location
+    tags: tags
+    githubRepository: githubRepository
+    environments: environments
+  }
+}
+
+module dbverify 'modules/dbverify-identity.bicep' = [for env in environments: {
+  name: 'azco-dbverify-identity-${env}'
+  scope: resourceGroup('rg-noetva-${env}')
+  params: {
+    namePrefix: 'noetva-${env}-eus2'
+    location: location
+    tags: union(tags, { environment: env })
+    acrName: 'noetva${env}eus2acr'
   }
 }]
 
+resource cicd 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = [for env in environments: {
+  scope: resourceGroup('rg-noetva-${env}')
+  name: 'noetva-${env}-eus2-id-cicd'
+}]
+
+module heartbeat 'modules/lifecycle-heartbeat.bicep' = {
+  name: 'azco-lifecycle-heartbeat'
+  scope: rg
+  params: {
+    namePrefix: namePrefix
+    location: location
+    tags: tags
+    alertEmail: alertEmail
+    environmentWriters: [for (env, i) in environments: {
+      env: env
+      lifecyclePrincipalId: identity.outputs.lifecyclePrincipalIds[i]
+    }]
+  }
+}
+
+module storage 'modules/lifecycle-state-storage.bicep' = {
+  name: 'azco-lifecycle-state-storage'
+  scope: rg
+  params: {
+    namePrefix: namePrefix
+    location: location
+    tags: tags
+    logAnalyticsWorkspaceId: heartbeat.outputs.workspaceId
+    tableWriterRoleId: identity.outputs.tableWriterRoleId
+    evidenceReaderRoleId: identity.outputs.evidenceReaderRoleId
+    evidenceCreatorRoleId: identity.outputs.evidenceCreatorRoleId
+    environmentPrincipals: [for (env, i) in environments: {
+      env: env
+      lifecyclePrincipalId: identity.outputs.lifecyclePrincipalIds[i]
+      verifyExecPrincipalId: verifyExec.outputs.principalIds[i]
+      cicdPrincipalId: cicd[i].properties.principalId
+      dbverifyPrincipalId: dbverify[i].outputs.principalId
+    }]
+  }
+}
+
+// Control-plane roles at each environment RG only -- never subscription-wide.
+module lifecycleOperator 'modules/lifecycle-role-assignment.bicep' = [for (env, i) in environments: {
+  name: 'azco-lifecycle-operator-${env}'
+  scope: resourceGroup('rg-noetva-${env}')
+  params: {
+    principalId: identity.outputs.lifecyclePrincipalIds[i]
+    roleDefinitionId: identity.outputs.lifecycleOperatorRoleId
+  }
+}]
+
+module verifyExecReader 'modules/lifecycle-role-assignment.bicep' = [for (env, i) in environments: {
+  name: 'azco-verify-exec-reader-${env}'
+  scope: resourceGroup('rg-noetva-${env}')
+  params: {
+    principalId: verifyExec.outputs.principalIds[i]
+    roleDefinitionId: identity.outputs.verifyExecutorReaderRoleId
+  }
+}]
+
+output environmentsValidated bool = assertOnlyDevDemo
 output storageAccountName string = storage.outputs.storageAccountName
-output tableName string = storage.outputs.tableName
-output tableEndpoint string = storage.outputs.tableEndpoint
-output lifecycleIdentityClientId string = identity.outputs.lifecycleIdentityClientId
-output lifecycleRoleId string = identity.outputs.lifecycleRoleId
+output verifyExecutorRoleId string = identity.outputs.verifyExecutorRoleId
+// Client IDs and ingest URLs are OPERATIONALLY-SENSITIVE: the operator stores
+// them as GitHub environment SECRETS (RT-6); they are never committed.
+output lifecycleClientIds array = identity.outputs.lifecycleClientIds
+output verifyExecClientIds array = verifyExec.outputs.clientIds
+output verifyExecPrincipalIds array = verifyExec.outputs.principalIds
+output heartbeatIngestUrls array = heartbeat.outputs.ingestUrls

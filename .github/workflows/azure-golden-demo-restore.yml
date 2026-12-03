@@ -1,65 +1,61 @@
 name: Azure Golden Demo Restore
 
-# CDD-087 §15: manual only, demo-only. Unlike azure-deploy.yml, this
-# workflow takes NO environment input at all -- dev/staging/prod must be
-# structurally unreachable through it, not merely discouraged by
-# convention. Every `az` command below hardcodes the literal "demo"
-# resource-group/Job name; there is no variable substitution path by which
-# a caller could redirect this workflow at another environment.
+# CDD-087 s.15: manual only, demo-only, no environment input -- every
+# resource name below is the literal "demo". CDD-095 AZCO-I1 adds only:
+#   * DEPLOY-style ownership (the restore may run only while demo is
+#     READY/IN_USE and no other lifecycle operation owns it), and
+#   * execution-name tracking: the result of THE execution this run started
+#     is polled, never the first entry of an unordered list (L-09).
 on:
   workflow_dispatch: {}
 
 permissions:
-  id-token: write   # required for OIDC federation to Azure -- no AZURE_CLIENT_SECRET anywhere
+  id-token: write   # OIDC federation to Azure -- no client secret anywhere
   contents: read
+  actions: read     # read-only: takeover evidence (F4/F5)
 
-# Noetva I-R2 Section 22 precedent: shares the identical concurrency domain
-# every lifecycle/deploy workflow for `demo` already uses, so restore can
-# never race a start/stop/TTL-sweep/restart-monitor/deploy run targeting
-# the same environment.
 concurrency:
   group: lifecycle-demo
   cancel-in-progress: false
+
+env:
+  NOETVA_LIFECYCLE_ACTOR: ${{ github.actor }}
 
 jobs:
   golden-demo-restore:
     runs-on: ubuntu-latest
     environment: demo
+    env:
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      GH_TOKEN: ${{ github.token }}
     steps:
+      - uses: actions/checkout@v4
+
       - name: Azure login (OIDC federation, no stored client secret)
         uses: azure/login@v2
         with:
           client-id: ${{ vars.NOETVA_CICD_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID || vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Verify the target resource group is the demo group
         run: |
           set -euo pipefail
           az group show --name "rg-noetva-demo" --query "name" -o tsv
 
-      - name: Start the Golden restore Job
+      - name: Require READY/IN_USE, acquire DEPLOY ownership, run the restore, track THAT execution
         run: |
           set -euo pipefail
-          az containerapp job start \
-            --name "noetva-demo-eus2-golden-restore" \
-            --resource-group "rg-noetva-demo"
-
-      - name: Wait for the Golden restore Job to complete
-        run: |
-          set -euo pipefail
-          for i in $(seq 1 60); do
-            status=$(az containerapp job execution list \
-              --name "noetva-demo-eus2-golden-restore" \
-              --resource-group "rg-noetva-demo" \
-              --query "[0].properties.status" -o tsv)
-            echo "golden-restore job status: $status"
-            if [ "$status" = "Succeeded" ]; then exit 0; fi
-            if [ "$status" = "Failed" ]; then
-              echo "::error::Golden restore Job failed -- restore and/or verification did not pass."
-              exit 1
-            fi
-            sleep 10
-          done
-          echo "::error::Golden restore Job did not complete in time."
-          exit 1
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          state=$(lifecycle_state_of demo)
+          case "$state" in READY|IN_USE) ;; *) echo "::error::demo is $state; the Golden restore requires READY/IN_USE"; exit 1 ;; esac
+          ownership_acquire demo DEPLOY
+          export NOETVA_LAST_EXECUTION_FILE="$RUNNER_TEMP/execution"; : > "$NOETVA_LAST_EXECUTION_FILE"
+          JOB=noetva-demo-eus2-golden-restore
+          mutate_with_ownership demo golden_restore_start "$JOB" containerapp_job_start_wait rg-noetva-demo "$JOB" 900 || exit 1
+          name=$(cat "$RUNNER_TEMP/execution")
+          status=$(az containerapp job execution show --name "noetva-demo-eus2-golden-restore" --resource-group "rg-noetva-demo" \
+            --job-execution-name "$name" --query properties.status -o tsv)
+          ownership_release demo
+          [ "$status" = "Succeeded" ] || { echo "::error::Golden restore execution $name ended $status"; exit 1; }
+          echo "Golden restore execution $name: Succeeded"

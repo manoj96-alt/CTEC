@@ -24,6 +24,14 @@ param logAnalyticsCustomerId string
 @description('Log Analytics shared key, required by the Container Apps Environment log configuration')
 param logAnalyticsSharedKey string
 
+@description('CDD-095 D-01: workload profiles, pinned to the live environment shape (a workload-profiles environment with the Consumption profile). Without this pin a recreation would depend on the API default and could produce a different environment type.')
+param workloadProfiles array = [
+  {
+    name: 'Consumption'
+    workloadProfileType: 'Consumption'
+  }
+]
+
 resource environment 'Microsoft.App/managedEnvironments@2024-03-01' = {
   name: '${namePrefix}-cae'
   location: location
@@ -41,6 +49,7 @@ resource environment 'Microsoft.App/managedEnvironments@2024-03-01' = {
       internal: false
     }
     zoneRedundant: false
+    workloadProfiles: workloadProfiles
   }
 }
 

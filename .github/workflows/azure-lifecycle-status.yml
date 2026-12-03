@@ -1,7 +1,8 @@
 name: Check Noetva Environment Status
 
-# Noetva I-R2 Section 35: read-only operator action, the "CHECK DEMO
-# STATUS" half of the founder UX. Never prints a secret value.
+# CDD-095: read-only operator view. Prints PUBLIC-SAFE values only (state
+# names, timestamps, operation kinds, booleans) -- never resource IDs,
+# principal IDs, fingerprints or az output (s.17: public workflow logs).
 on:
   workflow_dispatch:
     inputs:
@@ -9,7 +10,7 @@ on:
         description: "Environment to check"
         required: true
         type: choice
-        options: [dev, staging, demo]
+        options: [dev, demo]
 
 permissions:
   id-token: write
@@ -19,42 +20,44 @@ jobs:
   status:
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Azure login (lifecycle identity, OIDC federation)
+      - name: Azure login (environment lifecycle identity)
         uses: azure/login@v2
         with:
-          client-id: ${{ vars.NOETVA_LIFECYCLE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Report full lifecycle + Azure resource status (no secrets)
-        env:
-          NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      - name: Report lifecycle, ownership and Azure state (public-safe fields only)
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
-          env="${{ inputs.environment }}"
-          rg="rg-noetva-${env}"
-
-          row=$(lifecycle_table_read "$env")
-          pg_state=$(postgres_state "$rg" "noetva-${env}-eus2-pg" 2>/dev/null || echo "unknown")
-          backend_revision=$(containerapp_active_revision_name "$rg" "noetva-${env}-eus2-backend" 2>/dev/null || echo "unknown")
-          backend_active=$(containerapp_revision_active "$rg" "$backend_revision" 2>/dev/null || echo "unknown")
-          frontend_revision=$(containerapp_active_revision_name "$rg" "noetva-${env}-eus2-frontend" 2>/dev/null || echo "unknown")
-          frontend_active=$(containerapp_revision_active "$rg" "$frontend_revision" 2>/dev/null || echo "unknown")
-
+          lifecycle_require_env "$ENV_NAME"
+          row=$(lifecycle_row_read "$ENV_NAME" state)
+          ownrow=$(lifecycle_row_read "$ENV_NAME" ownership)
+          own=$(lc_cli ownership status --ownership-row-json "$ownrow")
+          pg=$(postgres_state "$RG" "noetva-${ENV_NAME}-eus2-pg" 2>/dev/null || echo "UNREADABLE")
+          fe=$(containerapp_running_status "$RG" "noetva-${ENV_NAME}-eus2-frontend" 2>/dev/null || echo "UNREADABLE")
+          be=$(containerapp_running_status "$RG" "noetva-${ENV_NAME}-eus2-backend" 2>/dev/null || echo "UNREADABLE")
+          field() { [ "$row" = "{}" ] && echo "-" || lc_json "$row" "d.get('$1') or '-'"; }
           cat <<EOF
-          environment:              $env
-          lifecycle state:          $(echo "$row" | jq -r '.state // "DORMANT"')
-          postgres actual state:    $pg_state
-          backend revision active:  $backend_active
-          frontend revision active: $frontend_active
-          TTL expiry:               $(echo "$row" | jq -r '.ttlExpiresAt // "none"')
-          hold expiry:              $(echo "$row" | jq -r '.holdUntil // "none"')
-          last transition at:       $(echo "$row" | jq -r '.lastTransitionAt // "never"')
-          last actor:               $(echo "$row" | jq -r '.lastActor // "none"')
-          last workflow run:        $(echo "$row" | jq -r '.lastWorkflowRunId // "none"')
-          next DB auto-restart risk:$(echo "$row" | jq -r '.dbAutoRestartRiskAt // "n/a"')
+          environment:               $ENV_NAME
+          lifecycle state:           $([ "$row" = "{}" ] && echo "UNINITIALIZED (run reconcile/adopt)" || field state)
+          ownership held / condition: $(lc_json "$own" "d['held']") / $(lc_json "$own" "d['condition']") (pending intent: $(lc_json "$own" "d['pending']"))
+          unknown-outcome alert due: $(lc_json "$own" "d['unknownAlertDue']")
+          postgres actual state:     $pg
+          frontend / backend:        $fe / $be
+          TTL expiry:                $(field ttlExpiresAt)
+          hold until:                $(field holdUntil)
+          last transition:           $(field lastTransitionAt) by $(field lastActor) ($(field lastOperationKind))
+          next DB auto-restart risk: $(field dbAutoRestartRiskAt)
+          monitor classification:    $(field pgMonitorState) at $(field pgMonitorObservedAt)
+          fingerprint recorded:      $([ "$(field contentFingerprint)" = "-" ] && echo no || echo yes) (at $(field fingerprintAt), origin $(field baselineOrigin))
+          integrity failure:         $(field integrityFailureVerdict) (since $(field integrityFailureAt); start operation $(field integrityFailureOperationId)) -- see guide Part 39a
           EOF

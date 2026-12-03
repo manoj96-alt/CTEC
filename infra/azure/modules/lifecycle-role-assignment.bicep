@@ -1,17 +1,13 @@
-// Assigns the Noetva Lifecycle Operator custom role to the lifecycle
-// identity, at whatever resource-group scope this module is deployed into
-// (see lifecycle-main.bicep's per-environment `scope:` loop). Kept as its
-// own tiny module because role assignment `name` (a guid()) must be
-// resolvable from plain parameters, not chained through a cross-scope
-// module output inline (the same BCP120 constraint discovered and
-// resolved in R1 -- see modules/role-assignments.bicep's own comment
-// history).
-metadata description = 'Assigns the lifecycle operator role at one resource-group scope'
+// Assigns one role to one principal at the resource-group scope this module
+// is deployed into (CDD-095 section 10.3). Kept as its own tiny module so the
+// assignment name (a guid()) is resolvable from plain parameters across
+// scopes (the BCP120 constraint noted in modules/role-assignments.bicep).
+metadata description = 'Assigns one role at one resource-group scope'
 
-@description('Principal ID of the lifecycle managed identity')
+@description('Principal ID of the managed identity')
 param principalId string
 
-@description('Full resource ID of the custom role definition to assign')
+@description('Full resource ID of the role definition to assign')
 param roleDefinitionId string
 
 resource assignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {

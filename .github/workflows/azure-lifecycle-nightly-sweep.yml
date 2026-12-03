@@ -1,112 +1,109 @@
 name: Noetva Nightly Lifecycle Sweep
 
-# Noetva I-R2 Section 20/21: configurable UTC schedule (not Pacific-coded),
-# checks policy/TTL/hold/deployment/migration for every lifecycle-managed
-# environment. GitHub `schedule` timing is best-effort (Noetva G-R2 Section
-# AY) -- acceptable for cost shutdown, disclosed, not pretended precise.
+# CDD-095 L-14/L-16: decides per environment (READY/IN_USE with expired or
+# absent TTL, no active HOLD, no deployment) and then CALLS the governed Stop
+# workflow (workflow_call) -- it never dispatches, so no `actions: write`.
+# FAILED_* and UNINITIALIZED environments raise a visible failure instead of
+# being skipped. Scheduled runs use their own concurrency group; mutual
+# exclusion with manual operations is enforced by ownership (s.12), not by
+# GitHub's single-pending-run concurrency. An environment whose lifecycle
+# secrets are not yet configured (demo before its separate authorization) is
+# skipped with a notice. GitHub schedules are best-effort.
 on:
   workflow_dispatch: {}
   schedule:
-    # 08:00 UTC default -- a reasoned, timezone-independent default
-    # (Noetva G-R2 Section V), not hardcoded to any founder timezone.
-    # Configurable by editing this cron expression.
     - cron: "0 8 * * *"
 
 permissions:
   id-token: write
   contents: read
+  actions: read
+
+env:
+  NOETVA_LIFECYCLE_ACTOR: ${{ github.actor }}
 
 jobs:
-  sweep:
-    strategy:
-      matrix:
-        environment: [dev, staging, demo]
-      fail-fast: false
-    concurrency:
-      group: lifecycle-${{ matrix.environment }}
-      cancel-in-progress: false
+  decide-dev:
     runs-on: ubuntu-latest
-    # Noetva R4-I (D2): job-level GitHub Environment binding, matching the
-    # id-lifecycle federated credential's per-environment subject
-    # (infra/azure/modules/lifecycle-identity.bicep). Previously absent --
-    # the scheduled matrix jobs authenticated with a ref-based OIDC
-    # subject that matched none of the three credentials, distinct from
-    # (and in addition to) D1's persistence gap.
-    environment: ${{ matrix.environment }}
+    environment: dev
+    concurrency: { group: lifecycle-sched-dev, cancel-in-progress: false }
+    outputs:
+      stop: ${{ steps.decide.outputs.stop }}
+    env: { ENV_NAME: dev, NOETVA_LIFECYCLE_STORAGE_ACCOUNT: "${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}", GH_TOKEN: "${{ github.token }}", CONFIGURED: "${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID != '' }}" }
     steps:
       - uses: actions/checkout@v4
-
-      - name: Azure login (lifecycle identity, OIDC federation)
+      - name: Skip unconfigured environment
+        id: cfg
+        run: |
+          if [ "$CONFIGURED" != "true" ]; then echo "::notice::$ENV_NAME lifecycle not configured yet; skipping"; echo "run=false" >> "$GITHUB_OUTPUT"; else echo "run=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Azure login (environment lifecycle identity)
+        if: steps.cfg.outputs.run == 'true'
         uses: azure/login@v2
         with:
-          client-id: ${{ vars.NOETVA_LIFECYCLE_CLIENT_ID }}
-          tenant-id: ${{ vars.AZURE_TENANT_ID }}
-          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Evaluate whether this environment should be swept to DORMANT
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Decide
+        id: decide
+        if: steps.cfg.outputs.run == 'true'
         run: |
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
-          env="${{ matrix.environment }}"
+          row=$(lifecycle_row_read "$ENV_NAME" state)
+          action=$(lc_cli sweep-decision --environment "$ENV_NAME" --current-row-json "$row" --deploy-runs-json "$(deploy_runs_json)" | jq -r .action)
+          echo "sweep decision for $ENV_NAME: $action"
+          case "$action" in
+            STOP) echo "stop=true" >> "$GITHUB_OUTPUT" ;;
+            NONE) echo "stop=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::$ENV_NAME requires operator attention: $action"; exit 1 ;;
+          esac
 
-          row=$(lifecycle_table_read "$env")
-          state=$(echo "$row" | jq -r '.state // "DORMANT"')
-          if [ "$state" = "DORMANT" ] || [[ "$state" == FAILED_* ]]; then
-            echo "$env already $state -- nothing to sweep."
-            exit 0
-          fi
-
-          ttl=$(echo "$row" | jq -r '.ttlExpiresAt // empty')
-          ttl_expired=false
-          if [ -n "$ttl" ] && [ "$(date -u -d "$ttl" +%s 2>/dev/null || echo 0)" -le "$(date -u +%s)" ]; then
-            ttl_expired=true
-          fi
-
-          hold_until=$(echo "$row" | jq -r '.holdUntil // empty')
-          hold_active=false
-          if [ -n "$hold_until" ] && [ "$(date -u -d "$hold_until" +%s 2>/dev/null || echo 0)" -gt "$(date -u +%s)" ]; then
-            hold_active=true
-          fi
-
-          # STAGING-specific policy (Noetva G-R2 Section AL/I-R2 Section 20):
-          # never swept during an active release-validation/deployment
-          # window, regardless of TTL.
-          deployment_running=false
-          deployment_in_progress_for_environment "$env" && deployment_running=true
-
-          # Nightly sweep always fires for DEV regardless of TTL (dormant-
-          # by-default policy); DEMO/STAGING respect TTL expiry as their
-          # trigger, on top of the same hold/deployment/migration checks.
-          should_sweep=false
-          if [ "$env" = "dev" ]; then
-            should_sweep=true
-          elif [ "$ttl_expired" = "true" ]; then
-            should_sweep=true
-          fi
-
-          if [ "$hold_active" = "true" ]; then
-            echo "$env has an active HOLD until $hold_until -- skipping sweep."
-            exit 0
-          fi
-          if [ "$deployment_running" = "true" ]; then
-            echo "$env has a deployment in progress -- skipping sweep."
-            exit 0
-          fi
-          if [ "$should_sweep" != "true" ]; then
-            echo "$env TTL not yet expired and not DEV -- skipping sweep."
-            exit 0
-          fi
-
-          echo "::notice::$env is eligible for nightly sweep -- dispatching Stop Noetva Environment (reused, not duplicated)."
-          echo "should_stop=true" >> "$GITHUB_OUTPUT"
-        id: decide
-
-      - name: Dispatch the real Stop Noetva Environment workflow (reuses its own migration/deployment/session checks)
-        if: steps.decide.outputs.should_stop == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
+  decide-demo:
+    runs-on: ubuntu-latest
+    environment: demo
+    concurrency: { group: lifecycle-sched-demo, cancel-in-progress: false }
+    outputs:
+      stop: ${{ steps.decide.outputs.stop }}
+    env: { ENV_NAME: demo, NOETVA_LIFECYCLE_STORAGE_ACCOUNT: "${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}", GH_TOKEN: "${{ github.token }}", CONFIGURED: "${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID != '' }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Skip unconfigured environment
+        id: cfg
         run: |
-          gh workflow run azure-lifecycle-stop.yml -f environment="${{ matrix.environment }}"
+          if [ "$CONFIGURED" != "true" ]; then echo "::notice::$ENV_NAME lifecycle not configured yet; skipping"; echo "run=false" >> "$GITHUB_OUTPUT"; else echo "run=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Azure login (environment lifecycle identity)
+        if: steps.cfg.outputs.run == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Decide
+        id: decide
+        if: steps.cfg.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          row=$(lifecycle_row_read "$ENV_NAME" state)
+          action=$(lc_cli sweep-decision --environment "$ENV_NAME" --current-row-json "$row" --deploy-runs-json "$(deploy_runs_json)" | jq -r .action)
+          echo "sweep decision for $ENV_NAME: $action"
+          case "$action" in
+            STOP) echo "stop=true" >> "$GITHUB_OUTPUT" ;;
+            NONE) echo "stop=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::$ENV_NAME requires operator attention: $action"; exit 1 ;;
+          esac
+
+
+  stop-dev:
+    needs: decide-dev
+    if: needs.decide-dev.outputs.stop == 'true'
+    uses: ./.github/workflows/azure-lifecycle-stop.yml
+    with: { environment: dev, initiator: SCHEDULE }
+    secrets: inherit
+
+  stop-demo:
+    needs: decide-demo
+    if: needs.decide-demo.outputs.stop == 'true'
+    uses: ./.github/workflows/azure-lifecycle-stop.yml
+    with: { environment: demo, initiator: SCHEDULE }
+    secrets: inherit
