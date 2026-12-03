@@ -489,3 +489,36 @@ def test_baseline_retry_after_failed_baseline_only_without_trust_or_failure():
     assert not baseline_allowed(_replace(trusted(), state=S.FAILED_BASELINE))
     assert not baseline_allowed(_replace(LifecycleRow("dev", S.FAILED_BASELINE, "e"), **HELD))
     assert not baseline_allowed(LifecycleRow("dev", S.FAILED_START, "e"))
+
+
+# ---- CDD-096 s.9.3: protected reconciliation record (state row) --------------------------
+
+def _persist(row, record, capsys):
+    entity = lifecycle_cli.row_to_entity(row) | {"etag": row.etag}
+    rc = lifecycle_cli.main(["persist-metadata", "--environment", "dev", "--current-row-json", json.dumps(entity), "--actor", "a",
+                             "--reconciliation-json", json.dumps(record)])
+    return rc, json.loads(capsys.readouterr().out)
+
+
+@pytest.mark.parametrize("verdict", ["APPLIED", "NOT_APPLIED"])
+def test_reconciliation_record_is_written_to_the_state_row(verdict, capsys):
+    rc, out = _persist(trusted(S.READY), {"kind": "app_update", "target": "noetva-dev-eus2-backend", "mutationId": "m1",
+                                          "verdict": verdict, "detail": "x" * 600}, capsys)
+    e = out["entity"]
+    assert rc == 0 and e["lastReconciliationVerdict"] == verdict and e["lastReconciliationKind"] == "app_update"
+    assert e["lastReconciliationMutationId"] == "m1" and e["lastReconciliationAt"] and len(e["lastReconciliationDetail"]) == 512
+    assert e["contentFingerprint"] == FP_A and e["state"] == "READY"      # nothing else changes
+
+
+@pytest.mark.parametrize("record", [{"kind": "app_update", "target": "t", "verdict": "AMBIGUOUS"}, {"target": "t", "verdict": "APPLIED"},
+                                    {"kind": "k", "verdict": "APPLIED"}, {"kind": "k", "target": "t"}])
+def test_reconciliation_record_requires_a_definite_verdict(record, capsys):
+    rc, out = _persist(trusted(S.READY), record, capsys)
+    assert rc == 1 and "error" in out
+
+
+def test_reconciliation_record_round_trips_and_never_touches_integrity(capsys):
+    rc, out = _persist(trusted(S.FAILED_START, **HELD), {"kind": "pg_stop", "target": "pg", "verdict": "APPLIED"}, capsys)
+    back = lifecycle_cli.row_from_entity("dev", out["entity"] | {"etag": "x"})
+    assert rc == 0 and integrity_unresolved(back) and back.last_reconciliation_verdict == "APPLIED"
+    assert back.content_fingerprint == FP_A and back.integrity_observed_content_fingerprint == FP_B
