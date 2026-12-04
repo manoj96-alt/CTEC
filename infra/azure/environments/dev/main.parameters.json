@@ -9,7 +9,7 @@
     "frontendImageReference": { "value": "REPLACE_AT_DEPLOY_TIME_WITH_DIGEST_REFERENCE" },
     "frontendHostname": { "value": "app.noetva.ai" },
     "customDomainCertificateName": { "value": "mc-rg-noetva-dev-app-noetva-ai-1184" },
-    "backendHostname": { "value": "" },
+    "backendHostname": { "value": "api-dev.noetva.ai" },
     "oidcIssuer": { "value": "REPLACE_WITH_ENTRA_EXTERNAL_ID_ISSUER_URL" },
     "oidcAudience": { "value": "REPLACE_WITH_BACKEND_APP_CLIENT_ID_GUID_NOT_URI" },
     "oidcJwksUrl": { "value": "REPLACE_WITH_ENTRA_EXTERNAL_ID_JWKS_URL" },
