@@ -1237,6 +1237,439 @@ ALL = [check_bicep_compiles, check_legacy_invariants, check_drift_corrections, c
        check_workflow_permissions, check_rbac_shape, check_policy_shape, check_db_verify_contract, check_v2_shim_integration]
 
 
+# ===== CDD-095 AZCO-I2 (s.19.2; CDD-096 s.19; I2-A01..A05) ==========================
+# Append-only I2 section. [STATIC] reads or compiles source. [LOCAL] evaluates the
+# template with `bicep snapshot` (Bicep's own ARM expression engine, offline, fake
+# subscription) in a disposable temp directory: the predicted resources, their
+# resolved identities, images, secret references and the fail() guards. None of
+# this is evidence that Azure can recreate anything (RUNTIME-UNPROVEN until I2-RT).
+
+RESUME = INFRA / "app-tier-resume.bicep"
+DR_BOOTSTRAP = REPO / "docs" / "deployment" / "azure" / "DR-BOOTSTRAP-001.md"
+I2_ENVS = ("dev", "demo")
+I2_STABLE = {"dev": {"frontend": "app.noetva.ai", "backend": "api-dev.noetva.ai"},
+             "demo": {"frontend": "demo.noetva.ai", "backend": "api-demo.noetva.ai"}}
+I2_ALLOWED_TYPES = {"Microsoft.App/managedEnvironments", "Microsoft.App/containerApps", "Microsoft.App/jobs",
+                    "Microsoft.Insights/diagnosticSettings"}
+I2_FORBIDDEN_IDENTITIES = ("id-cicd", "db-bootstrap", "id-dbverify", "id-verify-exec", "id-lifecycle", "id-hibernation")
+I2_MODULES = ("container-apps-environment.bicep", "container-app.bicep", "container-apps-job-migration.bicep",
+              "container-apps-job-golden-restore.bicep")
+# Distinct fake digest per workload: a workload resolving to another one's digest is a
+# per-resource image violation (I2-A03; the live migrate digest differs from the backend's).
+I2_DIGESTS = {"backend": "sha256:" + "a" * 64, "frontend": "sha256:" + "b" * 64,
+              "migrate": "sha256:" + "c" * 64, "golden-restore": "sha256:" + "d" * 64}
+I2_WORKLOADS = {
+    "backend": ("Microsoft.App/containerApps", "id-backend", "noetva/backend",
+                {("ctec-database-url", "ctec-database-url"), ("ctec-runtime-handoff-key", "ctec-runtime-handoff-key")}),
+    "frontend": ("Microsoft.App/containerApps", "id-frontend", "noetva/frontend", set()),
+    "migrate": ("Microsoft.App/jobs", "id-migration", "noetva/backend", {("ctec-database-url", "ctec-migration-database-url")}),
+    "golden-restore": ("Microsoft.App/jobs", "id-backend", "noetva/backend", {("ctec-database-url", "ctec-database-url")}),
+}
+I2_FAKE_SUB = "00000000-0000-0000-0000-00000000a2a2"
+
+
+def _i2_bicep_cli() -> str | None:
+    import shutil
+    found = shutil.which("bicep")
+    home = Path.home() / ".azure" / "bin" / "bicep"
+    return found or (str(home) if home.exists() else None)
+
+
+def _i2_workdir(tmp: Path, mutate=None) -> Path:
+    """Disposable copy of the template and the modules it uses (never the repository)."""
+    import shutil
+    work = tmp / "w"
+    if work.exists():
+        shutil.rmtree(work)
+    (work / "modules").mkdir(parents=True)
+    for name in I2_MODULES:
+        shutil.copy(MODULES / name, work / "modules" / name)
+    src = read(RESUME)
+    (work / "app-tier-resume.bicep").write_text(mutate(src) if mutate else src)
+    return work
+
+
+def _i2_params(env: str, **override) -> dict:
+    params = {
+        "environmentName": env,
+        "backendImageDigest": I2_DIGESTS["backend"], "frontendImageDigest": I2_DIGESTS["frontend"],
+        "migrateImageDigest": I2_DIGESTS["migrate"],
+        "goldenRestoreImageDigest": I2_DIGESTS["golden-restore"] if env == "demo" else "",
+        "oidcIssuer": "https://issuer.invalid/", "oidcAudience": "fake-audience", "oidcJwksUrl": "https://issuer.invalid/keys",
+        "oidcScopeClaim": "scp", "oidcTenantClaim": "noetva_tenant_id",
+        "corsOrigins": json.dumps([f"https://{I2_STABLE[env]['frontend']}"]),
+        "frontendCustomDomainBinding": "SniEnabled", "frontendCertificateName": "mc-fake-frontend",
+        "backendCustomDomainBinding": "SniEnabled", "backendCertificateName": "mc-fake-backend",
+    }
+    params.update(override)
+    return {k: v for k, v in params.items() if v is not None}
+
+
+def _i2_snapshot(work: Path, params: dict, resource_group: str) -> tuple[dict | None, str]:
+    cli = _i2_bicep_cli()
+    if cli is None:
+        return None, "bicep CLI not found"
+    def literal(value):
+        if isinstance(value, int):
+            return str(value)
+        return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'").replace("${", "\\${") + "'"
+    lines = ["using 'app-tier-resume.bicep'"] + [f"param {key} = {literal(value)}" for key, value in params.items()]
+    pfile = work / "case.bicepparam"
+    pfile.write_text("\n".join(lines) + "\n")
+    out = work / "case.snapshot.json"
+    if out.exists():
+        out.unlink()
+    proc = subprocess.run([cli, "snapshot", str(pfile), "--subscription-id", I2_FAKE_SUB, "--resource-group", resource_group,
+                           "--location", "eastus2", "--tenant-id", "00000000-0000-0000-0000-00000000b2b2"],
+                          capture_output=True, text=True, timeout=180)
+    if proc.returncode != 0 or not out.exists():
+        return None, (proc.stdout + proc.stderr).strip()[-600:]
+    return json.loads(out.read_text()), ""
+
+
+def _i2_violations(snapshot: dict, env: str) -> list[str]:
+    """Every I2 recreation rule evaluated on the resolved (predicted) resources."""
+    v: list[str] = []
+    prefix = f"noetva-{env}-eus2"
+    rg_root = f"/subscriptions/{I2_FAKE_SUB}/resourceGroups/rg-noetva-{env}/providers/"
+    blob = json.dumps(snapshot)
+    resources = snapshot.get("predictedResources") or []
+    for r in resources:
+        if r.get("type") not in I2_ALLOWED_TYPES:
+            v.append(f"forbidden-type:{r.get('type')}:{r.get('name')}")
+    for token in I2_FORBIDDEN_IDENTITIES:
+        if token in blob:
+            v.append(f"forbidden-identity-token:{token}")
+    if re.search(r"azurecontainerapps\.io|\b\d{1,3}(\.\d{1,3}){3}\b", blob.replace('"0.0.0.0"', '"<bind-all>"')):
+        v.append("environment-generated-fqdn-or-ip-literal")
+    if "api.noetva.ai" in blob:
+        v.append("reserved-production-hostname:api.noetva.ai")
+    expected_names = {f"{prefix}-cae", "diag-to-log-analytics", f"{prefix}-backend", f"{prefix}-frontend", f"{prefix}-migrate"}
+    if env == "demo":
+        expected_names.add(f"{prefix}-golden-restore")
+    names = [r.get("name") for r in resources]
+    if sorted(names) != sorted(expected_names):
+        v.append(f"resource-set:{sorted(set(names) ^ expected_names)}")
+    cae = next((r for r in resources if r.get("type") == "Microsoft.App/managedEnvironments"), None)
+    profiles = {p.get("name") for p in ((cae or {}).get("properties") or {}).get("workloadProfiles") or []}
+    if cae is None or profiles != {"Consumption"}:
+        v.append(f"environment-workload-profiles:{sorted(profiles)}")
+    cae_id = f"{rg_root}Microsoft.App/managedEnvironments/{prefix}-cae"
+    for workload, (rtype, identity, repo, secrets) in I2_WORKLOADS.items():
+        r = next((x for x in resources if x.get("name") == f"{prefix}-{workload}"), None)
+        if r is None:
+            continue
+        if r.get("type") != rtype:
+            v.append(f"{workload}:type:{r.get('type')}")
+        ident_id = f"{rg_root}Microsoft.ManagedIdentity/userAssignedIdentities/{prefix}-{identity}"
+        attached = sorted((r.get("identity") or {}).get("userAssignedIdentities") or {})
+        if attached != [ident_id] or (r.get("identity") or {}).get("type") != "UserAssigned":
+            v.append(f"{workload}:identity:{[a.rsplit('/', 1)[-1] for a in attached]}")
+        props = r.get("properties") or {}
+        conf = props.get("configuration") or {}
+        regs = conf.get("registries") or []
+        if regs != [{"server": f"noetva{env}eus2acr.azurecr.io", "identity": ident_id}]:
+            v.append(f"{workload}:registry")
+        got = set()
+        for s in conf.get("secrets") or []:
+            if "value" in s:
+                v.append(f"{workload}:inline-secret:{s.get('name')}")
+            url = s.get("keyVaultUrl") or ""
+            kv = f"https://{prefix}-kv.vault.azure.net/secrets/"
+            if not url.startswith(kv) or s.get("identity") != ident_id:
+                v.append(f"{workload}:secret-reference:{s.get('name')}")
+            got.add((s.get("name"), url[len(kv):] if url.startswith(kv) else url))
+        if got != secrets:
+            v.append(f"{workload}:secrets:{sorted(got ^ secrets)}")
+        if props.get("workloadProfileName") not in profiles or props.get("workloadProfileName") != "Consumption":
+            v.append(f"{workload}:workloadProfileName:{props.get('workloadProfileName')}")
+        env_id = props.get("managedEnvironmentId") or props.get("environmentId")
+        if env_id != cae_id:
+            v.append(f"{workload}:environment")
+        containers = (props.get("template") or {}).get("containers") or []
+        images = [c.get("image") for c in containers]
+        if images != [f"noetva{env}eus2acr.azurecr.io/{repo}@{I2_DIGESTS[workload]}"]:
+            v.append(f"{workload}:image:{images}")
+        declared = {s.get("name") for s in conf.get("secrets") or []}
+        for c in containers:
+            for e in c.get("env") or []:
+                if "secretRef" in e and e["secretRef"] not in declared:
+                    v.append(f"{workload}:undeclared-secretRef:{e['secretRef']}")
+        allowed_hosts = {I2_STABLE[env]["frontend"]} if workload == "frontend" else {I2_STABLE[env]["backend"]} if workload == "backend" else set()
+        for d in (conf.get("ingress") or {}).get("customDomains") or []:
+            if d.get("name") not in allowed_hosts:
+                v.append(f"{workload}:custom-domain-host:{d.get('name')}")
+            cert = d.get("certificateId")
+            if d.get("bindingType") == "SniEnabled":
+                if not (isinstance(cert, str) and cert.startswith(cae_id + "/managedCertificates/") and cert.count("/") == cae_id.count("/") + 2):
+                    v.append(f"{workload}:certificate-not-on-recreated-environment")
+            elif d.get("bindingType") != "Disabled" or cert:
+                v.append(f"{workload}:binding:{d.get('bindingType')}")
+    return v
+
+
+def _i2_compiled_violations(compiled: dict) -> list[str]:
+    v = []
+    params = compiled.get("parameters") or {}
+    for name, spec in params.items():
+        if str(spec.get("type", "")).lower().startswith("secure"):
+            v.append(f"secure-parameter:{name}")
+        if re.search(r"admin|password|secret|sharedkey", name, re.IGNORECASE):
+            v.append(f"admin-or-credential-parameter:{name}")
+    if (params.get("environmentName") or {}).get("allowedValues") != ["dev", "demo"]:
+        v.append(f"environment-allowlist:{(params.get('environmentName') or {}).get('allowedValues')}")
+    for name, spec in (compiled.get("outputs") or {}).items():
+        if re.search(r"list(Keys|Secrets)|secure", json.dumps(spec), re.IGNORECASE):
+            v.append(f"secret-output:{name}")
+    return v
+
+
+def _i2_source_violations(src: str) -> list[str]:
+    v = []
+    code = _non_comment(src)
+    for m in re.finditer(r"^resource\s+\w+\s+'([^'@]+)@[^']+'\s*(existing)?", code, re.MULTILINE):
+        if not (m.group(2) and m.group(1) == "Microsoft.OperationalInsights/workspaces"):
+            v.append(f"declared-resource:{m.group(1)}{' (existing)' if m.group(2) else ''}")
+    for m in re.finditer(r"^module\s+\w+\s+'([^']+)'", code, re.MULTILINE):
+        if m.group(1) not in {f"modules/{n}" for n in I2_MODULES}:
+            v.append(f"module:{m.group(1)}")
+    for token in ("roleAssignments", "roleDefinitions", "federatedIdentityCredentials", "listSecrets", "Microsoft.DBforPostgreSQL",
+                  "Microsoft.KeyVault", "Microsoft.ContainerRegistry", "db-verify", "staging", "'prod'") + I2_FORBIDDEN_IDENTITIES:
+        if token in code:
+            v.append(f"forbidden-token:{token}")
+    if len(re.findall(r"listKeys\(", code)) != 1 or "logAnalytics.listKeys().primarySharedKey" not in code:
+        v.append("listKeys-only-for-the-environment-log-configuration")
+    if re.search(r"param\s+\w*(certificateId|CertificateId|Fqdn|fqdn|StaticIp|staticIp)\w*\s", code):
+        v.append("old-endpoint-parameter")
+    return v
+
+
+def _i2_param_violations(env: str, values: dict) -> list[str]:
+    """CDD-095 s.17 / D-04: environment parameter files hold PUBLIC-SAFE values only."""
+    v = []
+    os_patterns = [
+        (r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b", "guid"),
+        (r"/subscriptions/", "resource-id"), (r"sha256:", "image-digest"), (r"azurecontainerapps\.io", "default-fqdn"),
+        (r"vault\.azure\.net", "key-vault-url"), (r"ciamlogin\.com|login\.microsoftonline|b2clogin", "oidc-endpoint"),
+        (r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "email"), (r"://[^/\s\"]*:[^/\s\"]*@", "credential-in-url"),
+        (r"AccountKey=|sig=|password=", "credential"), (r"\b\d{1,3}(\.\d{1,3}){3}\b", "ip-address"),
+    ]
+    for key, entry in values.items():
+        text = json.dumps(entry.get("value"))
+        for pattern, label in os_patterns:
+            if re.search(pattern, text):
+                v.append(f"{env}.{key}:{label}")
+        if "api.noetva.ai" in text:
+            v.append(f"{env}.{key}:reserved-production-hostname")
+    get = lambda k: (values.get(k) or {}).get("value")  # noqa: E731
+    if get("frontendHostname") != I2_STABLE[env]["frontend"]:
+        v.append(f"{env}.frontendHostname:{get('frontendHostname')}")
+    if get("backendHostname") != I2_STABLE[env]["backend"]:
+        v.append(f"{env}.backendHostname:{get('backendHostname')}")
+    if not re.fullmatch(rf"mc-rg-noetva-{env}-[a-z0-9-]+", get("customDomainCertificateName") or ""):
+        v.append(f"{env}.customDomainCertificateName:{get('customDomainCertificateName')}")
+    try:
+        origins = json.loads(get("corsOrigins") or "[]")
+    except ValueError:
+        origins = ["<unparseable>"]
+    if f"https://{I2_STABLE[env]['frontend']}" not in origins or any("*" in o for o in origins):
+        v.append(f"{env}.corsOrigins:{origins}")
+    return v
+
+
+def check_i2_bicep_builds():
+    ok, details = True, []
+    with tempfile.TemporaryDirectory() as out:
+        for entry in ("app-tier-resume.bicep", "main.bicep", "lifecycle-main.bicep", "cicd-authorization-main.bicep"):
+            proc = subprocess.run(["az", "bicep", "build", "--file", str(INFRA / entry), "--outfile", str(Path(out) / (entry + ".json"))],
+                                  capture_output=True, text=True)
+            warnings = [w for w in proc.stderr.splitlines() if "app-tier-resume.bicep" in w and "Warning" in w]
+            if proc.returncode != 0 or warnings:
+                ok = False
+                details.append(f"{entry}: {(proc.stderr.strip() or 'warning')[-300:]}")
+    check("[STATIC] I2-bicep-builds-app-tier-resume-main-lifecycle-cicd", ok,
+          "; ".join(details) or "app-tier-resume (0 warnings), main, lifecycle-main, cicd-authorization-main compile (temp dir)")
+
+
+def check_i2_static_contract():
+    compiled = _compiled("app-tier-resume.bicep")
+    src = read(RESUME)
+    sv, cv = _i2_source_violations(src), _i2_compiled_violations(compiled)
+    check("[STATIC] I2-resume-declares-no-persistent-resource-role-or-credential", not sv, "; ".join(sv) or
+          "only the 4 app-tier modules; existing only for the workspace; no role/federated/PostgreSQL/network/KV/ACR/identity")
+    check("[STATIC] I2-resume-no-admin-or-secure-parameter-dev-demo-only", not cv, "; ".join(cv) or
+          "no secure/admin/password parameter; environmentName allowedValues == [dev, demo]; no secret output")
+    digest_params = all((compiled["parameters"].get(p) or {}).get("minLength") == 71 == (compiled["parameters"].get(p) or {}).get("maxLength")
+                        for p in ("backendImageDigest", "frontendImageDigest", "migrateImageDigest"))
+    check("[STATIC] I2-A03-one-digest-parameter-per-workload", digest_params and "goldenRestoreImageDigest" in compiled["parameters"]
+          and not re.search(r"param\s+\w*ImageReference", src), "backend/frontend/migrate/golden-restore digests are separate inputs; no free-form image reference")
+    mods = {n: read(MODULES / n) for n in I2_MODULES[1:]}
+    wp = all("param workloadProfileName string = 'Consumption'" in s and "workloadProfileName: workloadProfileName" in s for s in mods.values())
+    check("[STATIC] I2-modules-accept-workloadProfileName", wp, "container-app, migration and golden-restore modules set workloadProfileName (default Consumption = live)")
+    ca = mods["container-app.bicep"]
+    check("[STATIC] I2-custom-domain-binding-type-is-explicit-and-guarded",
+          "contains(['SniEnabled', 'Disabled']" in ca and "SniEnabled requires certificateId" in ca and "Disabled must not carry a certificateId" in ca,
+          "SniEnabled needs a certificate; Disabled carries none; anything else fails")
+    tag_line = lambda text, env: re.search(rf"^\s*{env}: \{{ lifecyclePolicy:.*\}}$", text, re.MULTILINE)  # noqa: E731
+    res = read(INFRA / "resources.bicep")
+    tags_ok = all(tag_line(src, e) and tag_line(res, e) and tag_line(src, e).group(0).strip() == tag_line(res, e).group(0).strip() for e in I2_ENVS)
+    check("[STATIC] I2-A01-tags-identical-to-resources.bicep", tags_ok, "dev/demo lifecycle tags byte-identical")
+    names = lambda text: re.findall(r"\{ name: '(CTEC_[A-Z_]+)', value:", re.search(r"var backendEnvVars = \[(.*?)\n\]", text, re.DOTALL).group(1))  # noqa: E731
+    check("[STATIC] I2-A01-backend-env-names-identical-to-resources.bicep", names(src) == names(res), f"{names(src)}")
+    defaults = {k: compiled["parameters"][k].get("defaultValue") for k in ("backendMinReplicas", "backendMaxReplicas", "frontendMinReplicas", "frontendMaxReplicas")}
+    files = {e: json.loads(read(ENVIRONMENTS / e / "main.parameters.json"))["parameters"] for e in I2_ENVS}
+    mismatch = [f"{e}.{k}" for e in I2_ENVS for k, d in defaults.items() if files[e][k]["value"] != d]
+    check("[STATIC] I2-A01-scale-defaults-equal-dev-demo-parameter-files", not mismatch, "; ".join(mismatch) or f"{defaults}")
+    pv = [x for e in I2_ENVS for x in _i2_param_violations(e, files[e])]
+    check("[STATIC] I2-parameter-files-public-safe-and-stable-domains", not pv, "; ".join(pv) or
+          "dev/demo: PS values only; G-1 hostnames; certificate names; stable CORS origin; no api.noetva.ai")
+    staging_prod = [e for e in ("staging", "prod") if json.loads(read(ENVIRONMENTS / e / "main.parameters.json"))["parameters"].get("backendHostname", {}).get("value")]
+    check("[STATIC] I2-no-stable-domain-outside-dev-demo", not staging_prod, f"{staging_prod or 'staging/prod untouched'}")
+
+
+def check_i2_lifecycle_never_bootstraps_or_resumes():
+    hits = []
+    for path in list(WORKFLOWS.glob("*.yml")) + [OPS, LIFECYCLE / "lifecycle_cli.py", LIFECYCLE / "lifecycle_controller.py", LIFECYCLE / "ownership.py"]:
+        for n, line in enumerate(read(path).splitlines(), 1):
+            if re.search(r"db-bootstrap|run_db_bootstrap|001_create_roles|app-tier-resume", line):
+                hits.append(f"{path.name}:{n}")
+    check("[STATIC] I2-A04-no-routine-path-executes-bootstrap-or-resume-template", not hits, "; ".join(hits) or
+          "no workflow, ops script, CLI or controller references db-bootstrap or app-tier-resume (I3 wires Resume)")
+
+
+def check_i2_docs_contract():
+    dr = read(DR_BOOTSTRAP) if DR_BOOTSTRAP.exists() else ""
+    required = ["Required identities and permissions", "Credential references", "Database connectivity prerequisites",
+                "Role and grant recovery", "Idempotency and failure handling", "Verification", "Rollback",
+                "Protection of business and golden Demo data", "Authorization checkpoints", "Unresolved prerequisites"]
+    missing = [h for h in required if not re.search(rf"^##+ .*{re.escape(h)}", dr, re.MULTILINE)]
+    check("[STATIC] I2-A04-DR-BOOTSTRAP-001-complete", bool(dr) and not missing, f"missing: {missing}" if missing else "all I2-A04 sections present")
+    secretish = re.findall(r"postgres(ql)?(\+\w+)?://[^\s`<]*:[^\s`<]*@|AccountKey=|sig=|password\s*=\s*['\"][^<'\"]+['\"]|"
+                           r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b|/subscriptions/[0-9a-f]", dr)
+    check("[STATIC] I2-A04-DR-BOOTSTRAP-001-names-only", not secretish, f"{len(secretish)} credential/identifier-like value(s)" if secretish else "secret names only; no value, DSN, GUID or resource ID")
+    check("[STATIC] I2-A04-bootstrap-never-automatic", "never executes database bootstrap automatically" in dr and "G-4" in dr,
+          "Start/Stop/Hibernate/Resume never run bootstrap; deletion stays blocked by G-4")
+    guide = read(GUIDE)
+    part = guide[guide.find("# PART 27.1"):guide.find("# PART 28")]
+    need = ["Reconciliation contract", "app-tier-resume.bicep", "RUNTIME-UNPROVEN", "CDD-096 §12", "api-dev.noetva.ai", "api-demo.noetva.ai",
+            "app.noetva.ai", "demo.noetva.ai", "NEXT_PUBLIC_CTEC_API_ORIGIN"]
+    gone = [n for n in need if n not in part]
+    check("[STATIC] I2-guide-part-27.1-reconciliation-contract", not gone, f"missing: {gone}" if gone else "Part 27.1 states the reconciliation contract")
+
+
+def check_i2_local_recreation():
+    with tempfile.TemporaryDirectory() as tmp:
+        work = _i2_workdir(Path(tmp))
+        for env in I2_ENVS:
+            snap, err = _i2_snapshot(work, _i2_params(env), f"rg-noetva-{env}")
+            if snap is None:
+                check(f"[LOCAL] I2-A01-{env}-recreation-contract", False, err)
+                continue
+            vio = _i2_violations(snap, env)
+            check(f"[LOCAL] I2-A01-{env}-recreation-contract", not vio, "; ".join(vio) or
+                  f"{len(snap['predictedResources'])} predicted resources; exact identities, digests, named secrets, Consumption, stable domains")
+            stage = _i2_snapshot(work, _i2_params(env, frontendCustomDomainBinding="None", frontendCertificateName="",
+                                                  backendCustomDomainBinding="Disabled", backendCertificateName=""), f"rg-noetva-{env}")[0]
+            doms = {r["name"]: (r["properties"]["configuration"].get("ingress") or {}).get("customDomains") for r in (stage or {}).get("predictedResources", [])
+                    if r.get("type") == "Microsoft.App/containerApps"}
+            check(f"[LOCAL] I2-A02-{env}-binding-stages", stage is not None and not _i2_violations(stage, env)
+                  and doms.get(f"noetva-{env}-eus2-frontend") is None
+                  and doms.get(f"noetva-{env}-eus2-backend") == [{"name": I2_STABLE[env]["backend"], "bindingType": "Disabled", "certificateId": None}],
+                  "None = no binding (Resume step 1); Disabled = hostname without certificate (step 5)")
+        refusals = [
+            ("wrong-resource-group", "dev", {}, "rg-noetva-demo", "resource group must be"),
+            ("uppercase-digest", "dev", {"backendImageDigest": "sha256:" + "A" * 64}, None, "backendImageDigest"),
+            ("tag-instead-of-digest", "dev", {"frontendImageDigest": "latest" + "x" * 65}, None, "frontendImageDigest"),
+            ("short-digest", "dev", {"migrateImageDigest": "sha256:abc"}, None, "minimum allowable length is 71"),
+            ("golden-restore-digest-in-dev", "dev", {"goldenRestoreImageDigest": I2_DIGESTS["golden-restore"]}, None, "must be empty outside demo"),
+            ("demo-without-golden-restore-digest", "demo", {"goldenRestoreImageDigest": ""}, None, "demo requires goldenRestoreImageDigest"),
+            ("cors-wildcard", "demo", {"corsOrigins": '["*"]'}, None, "without a wildcard"),
+            ("cors-http-origin", "dev", {"corsOrigins": '["https://app.noetva.ai", "http://app.noetva.ai"]'}, None, "https origins"),
+            ("cors-without-stable-origin", "dev", {"corsOrigins": '["https://example.invalid"]'}, None, "must contain https://app.noetva.ai"),
+            ("sni-without-certificate", "dev", {"backendCertificateName": ""}, None, "backendCertificateName is required"),
+            ("disabled-with-certificate", "demo", {"frontendCustomDomainBinding": "Disabled"}, None, "frontendCertificateName is required exactly"),
+            ("staging-environment", "dev", {"environmentName": "staging"}, "rg-noetva-staging", "staging"),
+            ("other-region", "dev", {"location": "westus"}, None, "westus"),
+        ]
+        for label, env, override, rg, needle in refusals:
+            snap, err = _i2_snapshot(work, _i2_params(env, **override), rg or f"rg-noetva-{env}")
+            check(f"[LOCAL] I2-A05-refuses-{label}", snap is None and needle in err, "refused before any resource" if snap is None and needle in err else (err or "NOT refused")[-300:])
+
+
+# (label, mutation of app-tier-resume.bicep, expected violation substring, env)
+I2_MUTATIONS = [
+    ("postgresql-server", lambda s: s + "\nresource pg2 'Microsoft.DBforPostgreSQL/flexibleServers@2023-06-01-preview' = {\n  name: '${guardedPrefix}-pg'\n  location: location\n  sku: { name: 'Standard_B1ms', tier: 'Burstable' }\n  properties: { version: '16' }\n}\n", "forbidden-type:Microsoft.DBforPostgreSQL/flexibleServers", "dev"),
+    ("virtual-network", lambda s: s + "\nresource vnet2 'Microsoft.Network/virtualNetworks@2023-09-01' = {\n  name: '${guardedPrefix}-vnet'\n  location: location\n  properties: { addressSpace: { addressPrefixes: ['10.0.0.0/16'] } }\n}\n", "forbidden-type:Microsoft.Network/virtualNetworks", "dev"),
+    ("key-vault", lambda s: s + "\nresource kv2 'Microsoft.KeyVault/vaults@2023-07-01' = {\n  name: '${guardedPrefix}-kv'\n  location: location\n  properties: { tenantId: tenant().tenantId, sku: { family: 'A', name: 'standard' } }\n}\n", "forbidden-type:Microsoft.KeyVault/vaults", "dev"),
+    ("container-registry", lambda s: s + "\nresource acr2 'Microsoft.ContainerRegistry/registries@2023-07-01' = {\n  name: 'noetvadeveus2acr'\n  location: location\n  sku: { name: 'Basic' }\n}\n", "forbidden-type:Microsoft.ContainerRegistry/registries", "dev"),
+    ("managed-identity", lambda s: s + "\nresource uami 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {\n  name: '${guardedPrefix}-id-extra'\n  location: location\n}\n", "forbidden-type:Microsoft.ManagedIdentity/userAssignedIdentities", "dev"),
+    ("role-assignment", lambda s: s + "\nresource ra 'Microsoft.Authorization/roleAssignments@2022-04-01' = {\n  name: guid(guardedPrefix, 'ra')\n  properties: { principalId: '00000000-0000-0000-0000-000000000009', roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b24988ac-6180-42a0-ab88-20f7382dd24c') }\n}\n", "forbidden-type:Microsoft.Authorization/roleAssignments", "dev"),
+    ("federated-credential", lambda s: s + "\nresource fic 'Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials@2023-01-31' = {\n  name: '${guardedPrefix}-id-backend/gh-x'\n  properties: { issuer: 'https://token.actions.githubusercontent.com', subject: 'repo:x', audiences: ['api://AzureADTokenExchange'] }\n}\n", "forbidden-type:Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials", "dev"),
+    ("backend-attaches-id-cicd", lambda s: s.replace("'${namePrefix}-id-backend')", "'${namePrefix}-id-cicd')"), "backend:identity", "dev"),
+    ("frontend-attaches-id-dbverify", lambda s: s.replace("'${namePrefix}-id-frontend')", "'${namePrefix}-id-dbverify-dev')"), "frontend:identity", "dev"),
+    ("migrate-attaches-id-backend", lambda s: s.replace("managedIdentityId: migrationIdentityId", "managedIdentityId: backendIdentityId"), "migrate:identity", "dev"),
+    ("golden-restore-attaches-id-migration", lambda s: s.replace("    managedIdentityId: backendIdentityId\n    acrLoginServer: acrLoginServer\n    envVars: goldenRestoreEnvVars", "    managedIdentityId: migrationIdentityId\n    acrLoginServer: acrLoginServer\n    envVars: goldenRestoreEnvVars"), "golden-restore:identity", "demo"),
+    ("backend-extra-secret-reference", lambda s: s.replace("  { name: 'ctec-runtime-handoff-key', envName: 'CTEC_RUNTIME_HANDOFF_KEY', keyVaultUrl: '${keyVaultUri}secrets/ctec-runtime-handoff-key' }\n", "  { name: 'ctec-runtime-handoff-key', envName: 'CTEC_RUNTIME_HANDOFF_KEY', keyVaultUrl: '${keyVaultUri}secrets/ctec-runtime-handoff-key' }\n  { name: 'pg-admin', envName: 'PGPASSWORD', keyVaultUrl: '${keyVaultUri}secrets/postgres-admin-password' }\n"), "backend:secrets", "dev"),
+    ("migrate-uses-application-secret", lambda s: s.replace("secrets/ctec-migration-database-url'", "secrets/ctec-database-url'"), "migrate:secrets", "dev"),
+    ("frontend-mutable-tag", lambda s: s.replace("'${acrLoginServer}/noetva/frontend@${frontendImageDigest}'", "'${acrLoginServer}/noetva/frontend:latest'"), "frontend:image", "dev"),
+    ("migrate-inherits-backend-digest", lambda s: s.replace("noetva/backend@${migrateImageDigest}", "noetva/backend@${backendImageDigest}"), "migrate:image", "dev"),
+    ("golden-restore-inherits-backend-digest", lambda s: s.replace("noetva/backend@${goldenRestoreImageDigest}", "noetva/backend@${backendImageDigest}"), "golden-restore:image", "demo"),
+    ("foreign-registry", lambda s: s.replace("var acrLoginServer = '${replace('${namePrefix}acr', '-', '')}.azurecr.io'", "var acrLoginServer = 'noetvademoeus2acr.azurecr.io'"), "backend:registry", "dev"),
+    ("workload-profile-mismatch", lambda s: s.replace("    workloadProfileName: workloadProfileName\n    imageReference: '${acrLoginServer}/noetva/backend@${migrateImageDigest}'", "    workloadProfileName: 'Dedicated-D4'\n    imageReference: '${acrLoginServer}/noetva/backend@${migrateImageDigest}'"), "migrate:workloadProfileName", "dev"),
+    ("reserved-production-hostname", lambda s: s.replace("backend: 'api-dev.noetva.ai'", "backend: 'api.noetva.ai'"), "reserved-production-hostname", "dev"),
+    ("old-certificate-resource-id", lambda s: s.replace("certificateId: resourceId('Microsoft.App/managedEnvironments/managedCertificates', caeName, certificateName)", "certificateId: '/subscriptions/00000000-0000-0000-0000-00000000a2a2/resourceGroups/rg-noetva-dev/providers/Microsoft.App/managedEnvironments/old-cae/managedCertificates/${certificateName}'"), "certificate-not-on-recreated-environment", "dev"),
+    ("default-fqdn-cors", lambda s: s.replace("{ name: 'CTEC_CORS_ORIGINS', value: corsOrigins }", "{ name: 'CTEC_CORS_ORIGINS', value: '[\"https://x.eastus2.azurecontainerapps.io\"]' }"), "environment-generated-fqdn", "dev"),
+]
+I2_COMPILE_MUTATIONS = [
+    ("secure-admin-parameter", lambda s: s.replace("param oidcIssuer string", "@secure()\nparam postgresAdminPassword string = ''\n\nparam oidcIssuer string"), "secure-parameter:postgresAdminPassword"),
+    ("staging-allowed", lambda s: s.replace("@allowed([\n  'dev'\n  'demo'\n])", "@allowed([\n  'dev'\n  'demo'\n  'staging'\n])"), "environment-allowlist"),
+    ("secret-output", lambda s: s + "\noutput key string = logAnalytics.listKeys().primarySharedKey\n", "secret-output:key"),
+]
+
+
+def check_i2_adversarial_mutations():
+    """I2-A05: every rule must reject a disposable copy that breaks it (LOCAL, temp dir)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        for label, mutate, needle, env in I2_MUTATIONS:
+            src = read(RESUME)
+            if mutate(src) == src:
+                check(f"[LOCAL] I2-A05-mutation-{label}", False, "mutation did not apply (stale anchor)")
+                continue
+            work = _i2_workdir(Path(tmp), mutate)
+            snap, err = _i2_snapshot(work, _i2_params(env), f"rg-noetva-{env}")
+            found = _i2_violations(snap, env) if snap else []
+            found += _i2_source_violations(read(work / "app-tier-resume.bicep"))
+            hit = [f for f in found if needle in f]
+            check(f"[LOCAL] I2-A05-mutation-{label}", bool(hit) or (snap is None and needle in err),
+                  f"rejected: {hit[0]}" if hit else f"NOT rejected ({'; '.join(found)[:200] or err[-200:]})")
+        for label, mutate, needle in I2_COMPILE_MUTATIONS:
+            work = _i2_workdir(Path(tmp), mutate)
+            proc = subprocess.run(["az", "bicep", "build", "--file", str(work / "app-tier-resume.bicep"), "--stdout"], capture_output=True, text=True)
+            found = _i2_compiled_violations(json.loads(proc.stdout)) if proc.returncode == 0 else []
+            hit = [f for f in found if needle in f]
+            check(f"[STATIC] I2-A05-mutation-{label}", bool(hit), f"rejected: {hit[0]}" if hit else f"NOT rejected ({found})")
+    base = {e: json.loads(read(ENVIRONMENTS / e / "main.parameters.json"))["parameters"] for e in I2_ENVS}
+    param_mutations = [
+        ("guid-audience", "dev", "oidcAudience", "3a880f13-985d-4a71-be05-20f97b9bcfa3", "guid"),
+        ("default-fqdn-cors", "demo", "corsOrigins", '["https://noetva-demo-eus2-frontend.x.eastus2.azurecontainerapps.io", "https://demo.noetva.ai"]', "default-fqdn"),
+        ("subscription-scoped-id", "dev", "customDomainCertificateName", "/subscriptions/0/x", "resource-id"),
+        ("digest-in-parameter-file", "demo", "backendImageReference", "noetvademoeus2acr.azurecr.io/noetva/backend@sha256:" + "a" * 64, "image-digest"),
+        ("alert-email", "dev", "alertEmail", "oncall@example.com", "email"),
+        ("production-api-hostname", "dev", "backendHostname", "api.noetva.ai", "reserved-production-hostname"),
+        ("stable-origin-dropped", "demo", "corsOrigins", '["REPLACE_WITH_DEMO_FRONTEND_ORIGIN"]', "corsOrigins"),
+    ]
+    for label, env, key, value, needle in param_mutations:
+        values = json.loads(json.dumps(base[env]))
+        values[key] = {"value": value}
+        hit = [f for f in _i2_param_violations(env, values) if needle in f]
+        check(f"[STATIC] I2-A05-parameter-mutation-{label}", bool(hit), f"rejected: {hit[0]}" if hit else "NOT rejected")
+
+
+ALL_I2 = [check_i2_bicep_builds, check_i2_static_contract, check_i2_lifecycle_never_bootstraps_or_resumes, check_i2_docs_contract,
+          check_i2_local_recreation, check_i2_adversarial_mutations]
+ALL.extend(ALL_I2)
+
+
 def main() -> int:
     for fn in ALL:
         try:
