@@ -33,6 +33,7 @@ var verifyWorkflowFiles = [
   'azure-lifecycle-start.yml'
   'azure-lifecycle-stop.yml'
   'azure-lifecycle-reconcile.yml'
+  'azure-lifecycle-resume.yml'
 ]
 // One credential per (environment, workflow); no name-based subject (CDD-096 s.7).
 var idVerifyExecCredentials = flatten(map(range(0, length(environments)), i => map(verifyWorkflowFiles, wf => {

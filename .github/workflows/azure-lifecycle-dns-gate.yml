@@ -1,0 +1,116 @@
+name: DNS Gate Noetva Environment
+
+# CDD-095 s.15 (DNS-1, DNS-2, G-2/H-6) as amended by CDD-097 s.10.3 (AZCO-I3).
+# Cloudflare is MANUAL ONLY: this workflow holds no Cloudflare credential and calls
+# no Cloudflare API. It only queries DNS (both authoritative nameservers and, for
+# attach, 1.1.1.1 / 8.8.8.8 / 9.9.9.9), verifies the protected asuid.* TXT records
+# byte-for-byte, and advances the protected state of the SAME operation:
+#   mode=detach  HIBERNATE_AWAITING_DNS_DETACH -> HIBERNATE_DNS_DRAINING (absence verified;
+#                the DNS-1 drain is enforced before any deletion)
+#   mode=attach  RESUME_AWAITING_DNS_ATTACH -> RESUME_DNS_PROPAGATING (exact targets verified),
+#                then, re-run after the negative-TTL wait, -> RESUME_BINDING_HOSTNAMES
+# No Azure mutation. Never shortens a wait.
+run-name: "azure-lifecycle-dns-gate ${{ inputs.environment }} ${{ inputs.correlation_id || 'manual' }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environment"
+        required: true
+        type: choice
+        options: [dev, demo]
+      mode:
+        description: "detach (Hibernate) or attach (Resume)"
+        required: true
+        type: choice
+        options: [detach, attach]
+      operation_id:
+        description: "operationId of the Hibernate or Resume operation"
+        required: true
+        type: string
+      correlation_id:
+        description: "Optional UUIDv4 correlation ID (operator CLI)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: lifecycle-${{ inputs.environment }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+  actions: read
+  attestations: read  # E97-2 O-2: a Resume continuation re-verifies the manifest attestation (CDD-097 s.12.2)
+
+env:
+  NOETVA_LIFECYCLE_ACTOR: ${{ github.actor }}
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      MODE: ${{ inputs.mode }}
+      OP_INPUT: ${{ inputs.operation_id }}
+      CORRELATION_ID: ${{ inputs.correlation_id }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
+      NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate inputs (before any login)
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          lifecycle_require_env "$ENV_NAME"
+          i3_validate_correlation "$CORRELATION_ID"
+
+      - name: Azure login (LIFECYCLE)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Verify DNS against the authoritative nameservers (and public resolvers for attach); advance the gate
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          state=$(lifecycle_state_of "$ENV_NAME")
+          case "$MODE:$state" in
+            detach:HIBERNATE_AWAITING_DNS_DETACH) kind=HIBERNATE ;;
+            attach:RESUME_AWAITING_DNS_ATTACH|attach:RESUME_DNS_PROPAGATING) kind=RESUME ;;
+            *) echo "::error::mode $MODE does not apply in $state"; exit 1 ;;
+          esac
+          i3_continue "$ENV_NAME" "$OP_INPUT" "$kind"
+          i3_manifest_fetch "$ENV_NAME" "$RUNNER_TEMP/manifest.json"
+          # CDD-097 s.12.2 / E97-2 O-2: the attach gate continues the Resume operation, so the
+          # attestation is verified again here (fail-closed; no fallback, no waiver).
+          if [ "$kind" = RESUME ]; then i3_attestation_verify "$ENV_NAME" "$RUNNER_TEMP/manifest.json"; fi
+          vid=$(lc_json "$(cat "$RUNNER_TEMP/manifest.json")" "d['customDomainVerificationId']")
+          if [ "$MODE" = detach ]; then
+            i3_dns_observe "$ENV_NAME" detach "$RUNNER_TEMP/dns.json" "$vid"
+            lc_cli dns-check --environment "$ENV_NAME" --mode detach --observed-file "$RUNNER_TEMP/dns.json" >/dev/null
+            i3_record "$ENV_NAME" detachVerified
+            lifecycle_transition "$ENV_NAME" HIBERNATE_DNS_DRAINING
+            echo "::notice::DNS detach verified. After the DNS-1 drain (max(TTL, 300 s) + 600 s), run Hibernate action=delete operation_id=$OP_INPUT confirm=HIBERNATE-$ENV_NAME-g$(i3_operation_generation "$ENV_NAME")."
+          else
+            targets=$(i3_recreated_targets "$ENV_NAME" "$RG")
+            i3_dns_observe "$ENV_NAME" attach "$RUNNER_TEMP/dns.json" "$vid" "$targets"
+            lc_cli dns-check --environment "$ENV_NAME" --mode attach --observed-file "$RUNNER_TEMP/dns.json" >/dev/null
+            if [ "$state" = RESUME_AWAITING_DNS_ATTACH ]; then
+              i3_record "$ENV_NAME" attachVerified "$(jq -c '{negativeTtlSeconds: .negativeTtlSeconds}' "$RUNNER_TEMP/dns.json")"
+              lifecycle_transition "$ENV_NAME" RESUME_DNS_PROPAGATING
+              echo "::notice::DNS attach verified. Re-run this gate after the negative-TTL wait (negative TTL + 120 s) to advance to hostname binding."
+            else
+              lifecycle_transition "$ENV_NAME" RESUME_BINDING_HOSTNAMES
+              echo "::notice::DNS propagated on the authoritative nameservers and public resolvers. Run Resume action=bind operation_id=$OP_INPUT."
+            fi
+          fi

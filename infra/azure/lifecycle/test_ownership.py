@@ -422,3 +422,70 @@ def test_interleavings_two_manual_operations_are_mutually_exclusive():
         assert len(issued) <= 2
         if len(issued) == 2:
             assert issued[0][2] < issued[1][2]
+
+
+# ===== AZCO-I3 ownership kinds (CDD-097 s.7.4) and I3 reconciliation (E97-1 s.4) =====
+
+@pytest.mark.parametrize("kind", [OwnerKind.HIBERNATE, OwnerKind.RESUME])
+def test_i3_operations_hold_24h_and_a_lapsed_lease_never_permits_takeover_before_the_deadline(kind):
+    o = owned(kind, op="op-i3")
+    assert o.operation_deadline_at == T0 + timedelta(hours=24)
+    later = T0 + timedelta(hours=6)  # lease long lapsed at a human checkpoint
+    done = TakeoverEvidence(True, T0 + timedelta(minutes=5))
+    for requester in (OwnerKind.CONTAINMENT, OwnerKind.STOP, OwnerKind.RECONCILE_MUTATION, OwnerKind.HIBERNATE, OwnerKind.START):
+        ok, _ = can_takeover(o, requester, later, done)
+        assert not ok
+
+
+@pytest.mark.parametrize("kind, permitted", [
+    (OwnerKind.HIBERNATE, {OwnerKind.HIBERNATE, OwnerKind.CONTAINMENT, OwnerKind.RECONCILE_MUTATION}),
+    (OwnerKind.RESUME, {OwnerKind.CONTAINMENT, OwnerKind.RECONCILE_MUTATION}),
+])
+def test_after_the_deadline_only_the_permitted_kinds_take_over(kind, permitted):
+    o = owned(kind, op="op-i3")
+    after = T0 + timedelta(hours=25)
+    done = TakeoverEvidence(True, T0 + timedelta(hours=1))
+    for requester in OwnerKind:
+        ok, _ = can_takeover(o, requester, after, done)
+        assert ok is (requester in permitted), requester
+    assert not can_takeover(o, OwnerKind.CONTAINMENT, after, TakeoverEvidence(False, None))[0]
+
+
+def i3_evidence(first, second):
+    return ReconcileEvidence(True, T0 + timedelta(minutes=1), T0 + timedelta(minutes=20), first, T0 + timedelta(minutes=26), second, 0, 0)
+
+
+@pytest.mark.parametrize("kind, obs, verdict", [
+    ("i3_delete", {"present": False}, Verdict.APPLIED),
+    ("i3_delete", {"present": True, "provisioningState": "Succeeded"}, Verdict.NOT_APPLIED),
+    ("i3_delete", {"present": True, "provisioningState": "Deleting"}, Verdict.AMBIGUOUS),
+    ("i3_cert_delete", {"present": False}, Verdict.APPLIED),
+    ("i3_hostname_add", {"present": True}, Verdict.APPLIED),
+    ("i3_hostname_add", {"present": False}, Verdict.NOT_APPLIED),
+    ("i3_acr_lock", {"locked": True}, Verdict.APPLIED),
+    ("i3_acr_lock", {"locked": False}, Verdict.NOT_APPLIED),
+    ("i3_cert_create", {"present": True, "provisioningState": "Succeeded"}, Verdict.APPLIED),
+    ("i3_cert_create", {"present": True, "provisioningState": "Pending"}, Verdict.AMBIGUOUS),
+    ("i3_cert_create", {"present": False}, Verdict.NOT_APPLIED),
+    ("i3_deploy", {"present": True, "provisioningState": "Succeeded", "reconciled": False}, Verdict.NOT_APPLIED),
+    ("i3_deploy", {"present": True, "provisioningState": "Succeeded", "reconciled": True}, Verdict.APPLIED),
+    ("i3_delete", {}, Verdict.AMBIGUOUS),
+])
+def test_i3_reconciliation_is_observation_based_and_never_reissues(kind, obs, verdict):
+    pending = PendingMutation("m", kind, "/t", T0)
+    assert reconcile_outcome(pending, i3_evidence(obs, obs), T0 + timedelta(hours=1))[0] is verdict
+
+
+@pytest.mark.parametrize("expected, observed, verdict", [
+    ("false", False, Verdict.APPLIED), ("false", True, Verdict.NOT_APPLIED), ("true", True, Verdict.APPLIED), (None, True, Verdict.AMBIGUOUS),
+])
+def test_alert_reconciliation_needs_the_recorded_intended_value(expected, observed, verdict):
+    pending = PendingMutation("m", "i3_alert_set", "/t", T0, expected=expected)
+    obs = {"enabled": observed}
+    assert reconcile_outcome(pending, i3_evidence(obs, obs), T0 + timedelta(hours=1))[0] is verdict
+
+
+def test_unstable_or_failed_observations_stay_ambiguous():
+    pending = PendingMutation("m", "i3_delete", "/t", T0)
+    assert reconcile_outcome(pending, i3_evidence({"present": False}, {"present": True}), T0 + timedelta(hours=1))[0] is Verdict.AMBIGUOUS
+    assert reconcile_outcome(pending, i3_evidence(None, {"present": False}), T0 + timedelta(hours=1))[0] is Verdict.AMBIGUOUS

@@ -1,0 +1,289 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://noetva.ai/azco/status/v1",
+  "title": "azco-status/v1 (CDD-097 s.11.3): one AZCO-STATUS-V1 line per environment; PUBLIC-SAFE fields only",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "environment",
+    "correlationId",
+    "runId",
+    "runAttempt",
+    "observedAt",
+    "state",
+    "operationId",
+    "operationKind",
+    "operationStep",
+    "generation",
+    "ownership",
+    "checkpoint",
+    "fundraisingWindowUntil",
+    "rowReadOk"
+  ],
+  "properties": {
+    "schema": {
+      "const": "azco-status/v1"
+    },
+    "environment": {
+      "enum": [
+        "dev",
+        "demo"
+      ]
+    },
+    "correlationId": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "runId": {
+      "type": "string",
+      "pattern": "^([0-9]{1,20}|local)$"
+    },
+    "runAttempt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "observedAt": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?\\+00:00$"
+    },
+    "state": {
+      "enum": [
+        "DORMANT",
+        "START_REQUESTED",
+        "STARTING_DATABASE",
+        "STARTING_VERIFYING_DATA",
+        "STARTING_APPLICATION",
+        "VERIFYING",
+        "START_AWAITING_AUTH_ATTESTATION",
+        "READY",
+        "IN_USE",
+        "DRAIN_REQUESTED",
+        "STOPPING_APPLICATION",
+        "STOPPING_VERIFYING_DATA",
+        "STOPPING_DATABASE",
+        "BASELINE_REQUESTED",
+        "BASELINE_VERIFYING_DATA",
+        "FAILED_START",
+        "FAILED_STOP",
+        "FAILED_BASELINE",
+        "HIBERNATE_REQUESTED",
+        "HIBERNATE_CAPTURING_MANIFEST",
+        "HIBERNATE_MANIFEST_VERIFIED",
+        "HIBERNATE_AWAITING_DNS_DETACH",
+        "HIBERNATE_DNS_DRAINING",
+        "HIBERNATE_DELETING_APPLICATION_TIER",
+        "HIBERNATE_DELETING_ENVIRONMENT",
+        "HIBERNATED",
+        "RESUME_REQUESTED",
+        "RESUME_RECREATING_ENVIRONMENT",
+        "RESUME_RECREATING_APPLICATION_TIER",
+        "RESUME_AWAITING_ACCESS_RESTORATION",
+        "RESUME_AWAITING_DNS_ATTACH",
+        "RESUME_DNS_PROPAGATING",
+        "RESUME_BINDING_HOSTNAMES",
+        "RESUME_ISSUING_CERTIFICATES",
+        "RESUME_BINDING_CERTIFICATES",
+        "RESUME_STARTING_DATABASE",
+        "RESUME_VERIFYING",
+        "RESUME_AWAITING_AUTH_ATTESTATION",
+        "FAILED_HIBERNATE",
+        "FAILED_RESUME",
+        "UNINITIALIZED"
+      ]
+    },
+    "operationId": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "operationKind": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "START",
+        "STOP",
+        "BASELINE",
+        "DEPLOY",
+        "CONTAINMENT",
+        "ADOPT",
+        "ATTEST",
+        "VERIFY",
+        "RECONCILE_MUTATION",
+        "HIBERNATE",
+        "RESUME",
+        null
+      ]
+    },
+    "operationStep": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "DORMANT",
+        "START_REQUESTED",
+        "STARTING_DATABASE",
+        "STARTING_VERIFYING_DATA",
+        "STARTING_APPLICATION",
+        "VERIFYING",
+        "START_AWAITING_AUTH_ATTESTATION",
+        "READY",
+        "IN_USE",
+        "DRAIN_REQUESTED",
+        "STOPPING_APPLICATION",
+        "STOPPING_VERIFYING_DATA",
+        "STOPPING_DATABASE",
+        "BASELINE_REQUESTED",
+        "BASELINE_VERIFYING_DATA",
+        "FAILED_START",
+        "FAILED_STOP",
+        "FAILED_BASELINE",
+        "HIBERNATE_REQUESTED",
+        "HIBERNATE_CAPTURING_MANIFEST",
+        "HIBERNATE_MANIFEST_VERIFIED",
+        "HIBERNATE_AWAITING_DNS_DETACH",
+        "HIBERNATE_DNS_DRAINING",
+        "HIBERNATE_DELETING_APPLICATION_TIER",
+        "HIBERNATE_DELETING_ENVIRONMENT",
+        "HIBERNATED",
+        "RESUME_REQUESTED",
+        "RESUME_RECREATING_ENVIRONMENT",
+        "RESUME_RECREATING_APPLICATION_TIER",
+        "RESUME_AWAITING_ACCESS_RESTORATION",
+        "RESUME_AWAITING_DNS_ATTACH",
+        "RESUME_DNS_PROPAGATING",
+        "RESUME_BINDING_HOSTNAMES",
+        "RESUME_ISSUING_CERTIFICATES",
+        "RESUME_BINDING_CERTIFICATES",
+        "RESUME_STARTING_DATABASE",
+        "RESUME_VERIFYING",
+        "RESUME_AWAITING_AUTH_ATTESTATION",
+        "FAILED_HIBERNATE",
+        "FAILED_RESUME",
+        "UNINITIALIZED",
+        null
+      ]
+    },
+    "generation": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "maximum": 999999
+    },
+    "ownership": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "held",
+        "kind",
+        "condition",
+        "pendingIntent",
+        "protectedIntent",
+        "deadlineAt"
+      ],
+      "properties": {
+        "held": {
+          "type": "boolean"
+        },
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "START",
+            "STOP",
+            "BASELINE",
+            "DEPLOY",
+            "CONTAINMENT",
+            "ADOPT",
+            "ATTEST",
+            "VERIFY",
+            "RECONCILE_MUTATION",
+            "HIBERNATE",
+            "RESUME",
+            null
+          ]
+        },
+        "condition": {
+          "enum": [
+            "CLEAR",
+            "OUTCOME_UNKNOWN"
+          ]
+        },
+        "pendingIntent": {
+          "type": "boolean"
+        },
+        "protectedIntent": {
+          "type": "boolean"
+        },
+        "deadlineAt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?\\+00:00$"
+        }
+      }
+    },
+    "checkpoint": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "nextAction",
+        "deadlineAt"
+      ],
+      "properties": {
+        "name": {
+          "enum": [
+            "HIBERNATE_AWAITING_DNS_DETACH",
+            "RESUME_AWAITING_ACCESS_RESTORATION",
+            "RESUME_AWAITING_AUTH_ATTESTATION",
+            "RESUME_AWAITING_DNS_ATTACH",
+            "START_AWAITING_AUTH_ATTESTATION"
+          ]
+        },
+        "nextAction": {
+          "enum": [
+            "ATTEST_AUTHENTICATED_BROWSER_SESSION",
+            "CREATE_APPLICATION_CNAMES_THEN_RUN_DNS_GATE",
+            "DELETE_APPLICATION_CNAMES_THEN_RUN_DNS_GATE",
+            "RESTORE_ACCESS_THEN_CONTINUE_RESUME"
+          ]
+        },
+        "deadlineAt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?\\+00:00$"
+        }
+      }
+    },
+    "fundraisingWindowUntil": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?\\+00:00$"
+    },
+    "rowReadOk": {
+      "type": "boolean"
+    }
+  }
+}

@@ -522,3 +522,191 @@ def test_reconciliation_record_round_trips_and_never_touches_integrity(capsys):
     back = lifecycle_cli.row_from_entity("dev", out["entity"] | {"etag": "x"})
     assert rc == 0 and integrity_unresolved(back) and back.last_reconciliation_verdict == "APPLIED"
     assert back.content_fingerprint == FP_A and back.integrity_observed_content_fingerprint == FP_B
+
+
+# ===== AZCO-I3 (CDD-097 s.5, s.7, s.8, s.10.3; E97-1 s.5, s.9; E97-1(c); E97-2 s.4.4) =====
+
+from lifecycle_controller import (  # noqa: E402  (appended I3 section)
+    CHECKPOINT_STATES,
+    HIBERNATE_CHAIN,
+    I3_MUTATION_STATES,
+    RESUME_CHAIN,
+    STOPPED_EXPECTED_STATES,
+    dns_drain_complete,
+    dns_propagation_complete,
+    evaluate_dns_attach,
+    evaluate_dns_detach,
+    evaluate_hibernate_trust,
+    evaluate_i3_mutation,
+    i3_failed_state,
+    i3_guard_required,
+    next_hibernation_generation,
+)
+
+I3_VI = "noetvadeveus2acr.azurecr.io/noetva/db-verify@sha256:" + "d" * 64
+
+
+def i3_trusted(**kw):
+    base = dict(content_fingerprint="a" * 64, schema_fingerprint="b" * 64, fingerprint_spec_version="1",
+                fingerprint_at=NOW - timedelta(days=1), last_transition_at=NOW - timedelta(hours=20), baseline_origin="STOP",
+                fingerprint_runtime_metadata_sha256="c" * 64, fingerprint_verify_image=I3_VI)
+    base.update(kw)
+    return row(S.DORMANT, **base)
+
+
+def test_i3_chains_are_linear_with_a_failure_edge_each():
+    for chain, failed, last in ((HIBERNATE_CHAIN, S.FAILED_HIBERNATE, S.HIBERNATED), (RESUME_CHAIN, S.FAILED_RESUME, S.READY)):
+        for i, st in enumerate(chain):
+            nxt = chain[i + 1] if i + 1 < len(chain) else last
+            assert _ALLOWED_TRANSITIONS[st] == {nxt, failed}
+
+
+def test_ready_and_in_use_never_enter_hibernate_directly():
+    for st in (S.READY, S.IN_USE, S.START_REQUESTED):
+        with pytest.raises(TransitionRefused):
+            validate_transition(st, S.HIBERNATE_REQUESTED)
+    validate_transition(S.DORMANT, S.HIBERNATE_REQUESTED)
+    validate_transition(S.HIBERNATED, S.RESUME_REQUESTED)
+
+
+def test_i1_transitions_are_unchanged_by_i3():
+    assert _ALLOWED_TRANSITIONS[S.DORMANT] == {S.START_REQUESTED, S.BASELINE_REQUESTED, S.HIBERNATE_REQUESTED}
+    assert _ALLOWED_TRANSITIONS[S.READY] == _ALLOWED_TRANSITIONS[S.READY] - {S.HIBERNATE_REQUESTED}
+    assert S.HIBERNATE_REQUESTED not in _ALLOWED_TRANSITIONS[S.FAILED_START]
+
+
+def test_checkpoint_states_are_the_five_human_checkpoints():
+    assert CHECKPOINT_STATES == {S.START_AWAITING_AUTH_ATTESTATION, S.HIBERNATE_AWAITING_DNS_DETACH, S.RESUME_AWAITING_ACCESS_RESTORATION,
+                                 S.RESUME_AWAITING_DNS_ATTACH, S.RESUME_AWAITING_AUTH_ATTESTATION}
+
+
+def test_postgres_is_expected_stopped_until_the_late_resume_start():
+    assert S.HIBERNATED in STOPPED_EXPECTED_STATES and S.RESUME_BINDING_CERTIFICATES in STOPPED_EXPECTED_STATES
+    assert not {S.RESUME_STARTING_DATABASE, S.RESUME_VERIFYING, S.RESUME_AWAITING_AUTH_ATTESTATION} & STOPPED_EXPECTED_STATES
+
+
+# ---- E-11 trust, positive and negative (E97-1(c)) ----
+
+def test_e11_positive_trusted_dormant_row():
+    assert evaluate_hibernate_trust(i3_trusted(), now=NOW, verify_image=I3_VI) == []
+
+
+@pytest.mark.parametrize("over, needle", [
+    ({"data_verified_operation_id": "op"}, "must be NULL"),
+    ({"content_fingerprint": "x"}, "contentFingerprint"),
+    ({"schema_fingerprint": None}, "schemaFingerprint"),
+    ({"fingerprint_spec_version": None}, "fingerprintSpecVersion"),
+    ({"fingerprint_at": None}, "fingerprintAt missing"),
+    ({"fingerprint_at": NOW - timedelta(hours=1)}, "later than"),
+    ({"baseline_origin": "BASELINE_UNVERIFIED"}, "baselineOrigin"),
+    ({"fingerprint_runtime_metadata_sha256": None}, "runtime metadata"),
+    ({"fingerprint_verify_image": "verify:latest"}, "digest-pinned"),
+    ({"integrity_failure_at": NOW, "integrity_failure_verdict": "CONTENT_MISMATCH"}, "unresolved"),
+])
+def test_e11_negative(over, needle):
+    assert any(needle in r for r in evaluate_hibernate_trust(i3_trusted(**over), now=NOW, verify_image=I3_VI))
+
+
+def test_e11_other_verify_image_is_refused_not_assumed():
+    assert evaluate_hibernate_trust(i3_trusted(), now=NOW, verify_image="other@sha256:" + "e" * 64)
+
+
+def test_integrity_failure_blocks_hibernate_and_resume_entry():
+    failed = row(S.FAILED_START, integrity_failure_at=NOW, integrity_failure_verdict="CONTENT_MISMATCH", content_fingerprint="a" * 64)
+    for target in (S.HIBERNATE_REQUESTED, S.RESUME_REQUESTED):
+        with pytest.raises(TransitionRefused):
+            guard_fingerprint_transition(failed, target, operation_id="op", records_fingerprint=False, baseline_origin=None)
+
+
+# ---- generations (AM-R1 bounds) ----
+
+def test_generation_progression_and_retry_reuse():
+    assert next_hibernation_generation(row(S.DORMANT)) == 1
+    assert next_hibernation_generation(row(S.DORMANT, hibernation_generation="7")) == 8
+    assert next_hibernation_generation(row(S.FAILED_HIBERNATE, hibernation_generation="7")) == 7
+    assert next_hibernation_generation(row(S.FAILED_RESUME, hibernation_generation="7")) == 7
+    with pytest.raises(TransitionRefused, match="GENERATION_EXHAUSTED"):
+        next_hibernation_generation(row(S.DORMANT, hibernation_generation="999999"))
+    with pytest.raises(TransitionRefused):
+        next_hibernation_generation(row(S.FAILED_HIBERNATE))
+
+
+# ---- the I3 mutation-kind/state binding (E97-1 s.4-s.5; E97-2 s.4.4) ----
+
+def i3row(state, kind, **kw):
+    return row(state, operation_id="op", last_operation_kind=kind, **kw)
+
+
+def test_every_authorized_i3_mutation_is_bound_to_its_states_only():
+    for (owner, kind), states in I3_MUTATION_STATES.items():
+        for st in list(HIBERNATE_CHAIN) + list(RESUME_CHAIN):
+            extra = {"data_verified_operation_id": "op", "pg_config_verified_operation_id": "op"}
+            facts = {"postgresState": "Stopped", "frontendRunningStatus": "Stopped", "backendRunningStatus": "Stopped",
+                     "jobExecutionsNonTerminal": 0}
+            reasons = evaluate_i3_mutation(i3row(st, owner, **extra), owner_kind=owner, mutation_kind=kind, operation_id="op", facts=facts)
+            assert (reasons == []) is (st in states), (owner, kind, st, reasons)
+
+
+def test_unlisted_kinds_and_i3_kinds_under_i1_owners_are_refused():
+    assert evaluate_i3_mutation(i3row(S.HIBERNATE_DELETING_APPLICATION_TIER, "HIBERNATE"), owner_kind="HIBERNATE",
+                                mutation_kind="app_update", operation_id="op")
+    assert evaluate_i3_mutation(i3row(S.STARTING_DATABASE, "START"), owner_kind="START", mutation_kind="i3_delete", operation_id="op")
+    assert evaluate_i3_mutation(i3row(S.HIBERNATE_DELETING_APPLICATION_TIER, "HIBERNATE"), owner_kind="HIBERNATE",
+                                mutation_kind="i3_deploy", operation_id="op")
+    assert i3_guard_required("RESUME", "pg_start") and i3_guard_required("START", "i3_alert_set") and not i3_guard_required("START", "pg_start")
+
+
+def test_another_operations_row_is_refused():
+    assert evaluate_i3_mutation(row(S.HIBERNATE_DELETING_APPLICATION_TIER, operation_id="other", last_operation_kind="HIBERNATE"),
+                                owner_kind="HIBERNATE", mutation_kind="i3_delete", operation_id="op")
+
+
+def test_failed_state_mapping():
+    assert i3_failed_state(S.HIBERNATE_DNS_DRAINING) is S.FAILED_HIBERNATE
+    assert i3_failed_state(S.RESUME_VERIFYING) is S.FAILED_RESUME
+    assert i3_failed_state(S.READY) is None
+
+
+# ---- DNS gates (CDD-095 DNS-1/DNS-2; CDD-097 s.10.3) ----
+
+NSS = ["ns1.cf.example", "ns2.cf.example"]
+HOSTS = ["app.noetva.ai", "api-dev.noetva.ai"]
+ASUID = {h: "VID" for h in HOSTS}
+
+
+def detach_obs(**over):
+    obs = {"nameservers": NSS, "cname": {ns: {h: [] for h in HOSTS} for ns in NSS}, "asuid": {ns: dict(ASUID) for ns in NSS}}
+    obs.update(over)
+    return obs
+
+
+def test_dns_detach_requires_authoritative_absence_and_unchanged_asuid():
+    assert evaluate_dns_detach(detach_obs(), hostnames=HOSTS, asuid_expected=ASUID) == []
+    still = detach_obs()
+    still["cname"][NSS[1]][HOSTS[0]] = ["x.azurecontainerapps.io."]
+    failed = detach_obs()
+    failed["cname"][NSS[0]][HOSTS[1]] = None
+    asuid = detach_obs()
+    asuid["asuid"][NSS[0]][HOSTS[0]] = "OTHER"
+    for obs in (still, failed, asuid, detach_obs(nameservers=NSS[:1])):
+        assert evaluate_dns_detach(obs, hostnames=HOSTS, asuid_expected=ASUID)
+
+
+def test_dns_attach_requires_every_resolver_to_return_exactly_the_target():
+    targets = {h: f"{h}.target.example" for h in HOSTS}
+    sources = NSS + ["1.1.1.1", "8.8.8.8", "9.9.9.9"]
+    obs = {"nameservers": NSS, "cname": {s: {h: [t + "."] for h, t in targets.items()} for s in sources},
+           "asuid": {ns: dict(ASUID) for ns in NSS}}
+    assert evaluate_dns_attach(obs, targets=targets, asuid_expected=ASUID) == []
+    obs["cname"]["9.9.9.9"][HOSTS[0]] = ["stale.example."]
+    assert evaluate_dns_attach(obs, targets=targets, asuid_expected=ASUID)
+
+
+def test_dns_waits_are_never_shortened():
+    t = NOW
+    assert not dns_drain_complete(t, observed_ttl_seconds=60, now=t + timedelta(seconds=899))
+    assert dns_drain_complete(t, observed_ttl_seconds=60, now=t + timedelta(seconds=900))
+    assert not dns_drain_complete(t, observed_ttl_seconds=3600, now=t + timedelta(seconds=4199))
+    assert not dns_drain_complete(None, observed_ttl_seconds=300, now=t) and not dns_drain_complete(t, observed_ttl_seconds=None, now=t)
+    assert not dns_propagation_complete(t, negative_ttl_seconds=1800, now=t + timedelta(seconds=1919))
+    assert dns_propagation_complete(t, negative_ttl_seconds=1800, now=t + timedelta(seconds=1920))

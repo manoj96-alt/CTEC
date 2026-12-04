@@ -38,10 +38,50 @@ Everything below is a GitHub Actions "Run workflow" click. Only `dev` and `demo`
 - `app-tier-resume.bicep`: RG-scoped recreation of the ephemeral application tier only (managed environment, backend, frontend, migrate, Demo golden-restore). It has no persistent resource, no admin parameter, no role assignment and no federated credential; one digest per workload; the stable domains are fixed (G-1). Contract: guide Part 27.1R. The I2 section of `validation/lifecycle_static_checks.py` evaluates it offline with `bicep snapshot` and rejects adversarial mutations.
 - `docs/deployment/azure/DR-BOOTSTRAP-001.md`: separately authorized recovery of the database roles and grants. The lifecycle never runs bootstrap. The bootstrap jobs stay until G-4 approval and the prerequisites listed in that document are closed.
 
+**AZCO-I3 additions (SOURCE; never deployed by I3) — deep hibernation and governed Resume (CDD-097 + errata E97-1, E97-2):**
+
+| I want to... | Workflow | Inputs |
+|---|---|---|
+| Hibernate a DORMANT environment (deletes only the ephemeral tier) | `Hibernate Noetva Environment` | `action=begin`; after the DNS gate `action=delete`, `operation_id`, `confirm=HIBERNATE-<env>-g<generation>` |
+| Pass the DNS checkpoints (detach before deletion, attach before binding) | `DNS Gate Noetva Environment` | `mode=detach\|attach`, `operation_id` |
+| Resume a HIBERNATED environment (operator-gated, never unattended) | `Resume Noetva Environment` | `action=begin`; then `continue-access` (`confirm=CONTINUE-RESUME-<env>-g<generation>`, `probe_run_id`); then `bind`; READY only through `Attest…` |
+| Abort / abandon / reconcile an interrupted I3 mutation | `Hibernate…` / `Resume…` | `action=abort\|abandon\|reconcile-mutation` with the exact `confirm` |
+| Set or clear the Demo fundraising window (H-13) | `Hibernate Noetva Environment` | `action=fundraising-window`, `fundraising_until` (empty clears), `confirm=FUNDRAISING-demo` |
+
+**Guarantees enforced in source (I3):**
+- Exactly seven new mutation functions (E97-1 §4), each first refusing unless it runs under the I3 guard inside `mutate_with_ownership`; every I3 mutation is a three-step guarded unit (LIFECYCLE protected intent, the mutation under its login, LIFECYCLE clear) fenced by the protected `protectedFenceToken`. A default-deny classifier, structural checks and 38 permanent adversarial mutants keep it that way (`validation/lifecycle_static_checks.py`, I3 section).
+- Nothing is deleted before E-1…E-13 hold: a capture-once manifest, independent read-back, GitHub artifact attestation (no unsigned fallback), locked digests, the DNS drain and the explicit confirm. The bootstrap job is never a target; Hibernate refuses while it exists.
+- **E-10 permanent inventory (E97-2 §4):** a 24-row evidence contract — existence for every PERMANENT resource of `rg-noetva-<env>`, the named configuration and access fields, never database contents (the F9 fingerprint) — captured into the manifest as digests only and recomputed at Resume entry before anything is deployed. Missing, unreadable, incomplete, unclassified, throttled or changed evidence refuses.
+- **Key Vault:** secret *metadata* only (`id`, `enabled`, `updated`) through the ARM control plane; a response carrying a value refuses with `E10-KV-VALUE-PRESENT` and is never printed or stored. No Key Vault data action exists in any AZCO role.
+- **PostgreSQL configuration (P-7):** `require_secure_transport = on` and `azure.extensions = pgcrypto` are verified at `RESUME_VERIFYING`, after PostgreSQL is Ready and before db-verify; db-verify cannot start without that record, and apps start only after this Resume's data verification passed.
+- `lc_json` is a restricted tree-walking evaluator (E97-2 G-3): no `eval`, `exec` or `compile` path.
+
+**Inventory read permissions for `id-lifecycle-<env>` (E97-2 §4.2; granted live only at a separately authorized I3-RT):**
+
+| ID | Operation | Exact scope |
+|---|---|---|
+| P-1 | `Microsoft.Resources/subscriptions/resourceGroups/resources/read` | `rg-noetva-<env>` (lifecycle operator role) |
+| P-2 | `Microsoft.Network/virtualNetworks/subnets/read` | the `snet-postgres` subnet |
+| P-3 | `Microsoft.Network/privateDnsZones/virtualNetworkLinks/read` | the `…-pg-dns-link` link (fallback, only on an ARM rejection at I3-RT: its zone) |
+| P-4 | `Microsoft.KeyVault/vaults/secrets/read` | the environment Key Vault |
+| P-5 | `Microsoft.Consumption/budgets/read` | `rg-noetva-<env>` (lifecycle operator role) |
+| P-6 | `Microsoft.Authorization/policyAssignments/read` | `rg-noetva-<env>` (lifecycle operator role) |
+| P-7 | `Microsoft.DBforPostgreSQL/flexibleServers/configurations/read` | the environment PostgreSQL server |
+
+**I3-RT / V5 verification of these permissions (positive and negative, non-destructive; never in a source phase):**
+1. Positive: run `Resume…` `action=begin` up to its E-10 step only in an authorized V5 run, or the equivalent read commands under the LIFECYCLE login; every P-row read succeeds and the captured row count equals the expected set.
+2. Negative, by inspection only: `az rest --method get --url "https://management.azure.com<scope>/providers/Microsoft.Authorization/permissions?api-version=2022-04-01"` as `id-lifecycle-<env>` at each P-scope, plus an effective-RBAC diff. Required: no `dataActions` at the vault (no `getSecret/action`, no `readMetadata/action`), no write/delete/`*/action` beyond the frozen I1 start/stop actions, no scope beyond the table above.
+3. Never demonstrate a denial with a destructive call or a data-plane secret call. Documentation, Bicep builds, static checks and shim runs are **not** evidence of live authorization.
+
+**Operator evidence outside `rg-noetva-<env>` (E97-2 §4.7; procedural, not equivalent to automated verification):** at V5 and at every Resume access-restoration checkpoint, before applying any assignment, the environment Owner records one normalized JSON document (sorted keys, no whitespace) of `az group show` for `NetworkWatcherRG`, `rg-noetva-identity-<env>` and `rg-noetva-lifecycle`, `az resource list` and `az role assignment list --all` restricted to those groups, and `az policy definition show` for the H-12 definition, with its SHA-256, the `operationId`, generation and correlation ID. Any difference from the V5 baseline: do not restore access; the Resume then fails at its deadline with containment. Identifiers never go into GitHub.
+
+**Layout of the AZCO-I3 additions:** `lifecycle/{manifest.py, hibernation_targets.py, manifest_schema.json, status_schema_v1.json, test_manifest.py, test_hibernation_targets.py, test_hibernation_protocol.py}`; `.github/workflows/azure-lifecycle-{hibernate,resume,dns-gate}.yml`; `modules/{hibernation-identity,manifest-storage,lifecycle-inventory-access}.bicep`. Operator runbook: guide Parts 45b-45c.
+
 **Verification (local only):**
 ```bash
 python3 -m pytest -p no:cacheprovider infra/azure/lifecycle infra/azure/db-verify   # V0 (+ V2 interleavings)
-python3 infra/azure/validation/lifecycle_static_checks.py                          # V1 static + V2 shim
+python3 infra/azure/validation/lifecycle_static_checks.py                          # V1 static + V2 shim + I2 + I3 (C-1..C-10, mutants)
+python3 infra/azure/validation/cicd_authorization_checks.py                        # CDD-096 static (+ I3 append-only rules)
 infra/azure/db-verify/docker_verify_proof.sh                                       # V3 (Docker; disposable)
 ```
 

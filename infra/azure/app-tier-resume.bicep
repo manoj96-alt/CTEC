@@ -137,6 +137,10 @@ param backendCustomDomainBinding string
 @description('Name of the managed certificate on the RECREATED environment for the backend hostname. Required exactly when backendCustomDomainBinding = SniEnabled.')
 param backendCertificateName string = ''
 
+// ---- deterministic revision naming (CDD-097 s.6, AM-R1) -------------------
+@description('Resume revision suffix: exactly azco-<generation> (1..999999, no leading zero). Empty only for the V4-I2 what-if parity run.')
+param revisionSuffix string = ''
+
 // ---- derived names (deterministic; identical to main.bicep's modules) ----
 
 var namePrefix = 'noetva-${environmentName}-eus2'
@@ -202,6 +206,10 @@ var tags = {
 func isDigest(d string) bool =>
   length(d) == 71 && startsWith(d, 'sha256:') && empty(filter(range(7, 64), i => !contains('0123456789abcdef', substring(d, i, 1))))
 
+// Ternaries compile to the lazily evaluated if(): no substring() of a short value.
+func isRevisionSuffix(s string) bool =>
+  empty(s) ? true : ((length(s) < 6 || length(s) > 11) ? false : (startsWith(s, 'azco-') && substring(s, 5, 1) != '0' && empty(filter(range(5, length(s) - 5), i => !contains('0123456789', substring(s, i, 1))))))
+
 func isBindingConsistent(stage string, certificateName string) bool =>
   stage == 'SniEnabled' ? !empty(certificateName) : empty(certificateName)
 
@@ -217,6 +225,7 @@ var inputErrors = concat(
     ? (isDigest(goldenRestoreImageDigest) ? [] : ['demo requires goldenRestoreImageDigest (sha256:<64 lowercase hex>)'])
     : (empty(goldenRestoreImageDigest) ? [] : ['goldenRestoreImageDigest must be empty outside demo']),
   corsValid ? [] : ['corsOrigins must be a non-empty JSON array of https origins without a wildcard'],
+  isRevisionSuffix(revisionSuffix) ? [] : ['revisionSuffix must be empty or azco-<generation> (1..999999, no leading zero)'],
   contains(corsList, 'https://${frontendHostname}') ? [] : ['corsOrigins must contain https://${frontendHostname} (G-1)'],
   isBindingConsistent(frontendCustomDomainBinding, frontendCertificateName) ? [] : ['frontendCertificateName is required exactly when frontendCustomDomainBinding is SniEnabled'],
   isBindingConsistent(backendCustomDomainBinding, backendCertificateName) ? [] : ['backendCertificateName is required exactly when backendCustomDomainBinding is SniEnabled']
@@ -324,6 +333,7 @@ module backendApp 'modules/container-app.bicep' = {
     minReplicas: backendMinReplicas
     maxReplicas: backendMaxReplicas
     customDomains: domainBinding(backendCustomDomainBinding, backendHostname, caeName, backendCertificateName)
+    revisionSuffix: revisionSuffix
   }
 }
 
@@ -346,6 +356,7 @@ module frontendApp 'modules/container-app.bicep' = {
     minReplicas: frontendMinReplicas
     maxReplicas: frontendMaxReplicas
     customDomains: domainBinding(frontendCustomDomainBinding, frontendHostname, caeName, frontendCertificateName)
+    revisionSuffix: revisionSuffix
   }
 }
 

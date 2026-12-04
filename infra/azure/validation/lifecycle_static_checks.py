@@ -264,6 +264,9 @@ def check_mutation_confinement():
     ops_funcs, ops_stray = _functions_with_mutations(ops)
     allowed_ops = {"postgres_start_wait", "postgres_stop_wait", "containerapp_start_wait", "containerapp_stop_wait", "_verify_job_start_wait",
                    "containerapp_update_wait", "containerapp_job_update_wait", "containerapp_job_start_wait"}
+    # CDD-097 erratum E97-1 s.3(b)(1): exactly these seven AZCO-I3 wait functions (E97-1 s.4).
+    allowed_ops |= {"hibernation_delete_wait", "app_tier_deploy_wait", "managed_certificate_create_wait", "managed_certificate_delete_wait",
+                    "hostname_add_wait", "acr_digest_lock_wait", "migration_alert_set_wait"}
     check("[STATIC] V1-S2-ops-mutations-only-in-wait-functions", ops_funcs <= allowed_ops and not ops_stray,
           f"functions={sorted(ops_funcs)} stray={ops_stray}" if not (ops_funcs <= allowed_ops and not ops_stray) else f"mutations only in {sorted(ops_funcs)}")
     corpus = ops + "\n".join(_strip_unowned_deploy_branches(b) if wf.name == "azure-deploy.yml" else b
@@ -1527,11 +1530,35 @@ def check_i2_static_contract():
     check("[STATIC] I2-no-stable-domain-outside-dev-demo", not staging_prod, f"{staging_prod or 'staging/prod untouched'}")
 
 
+def _i2_ops_function_lines(names: tuple[str, ...]) -> set[int]:
+    """1-based OPS line numbers inside the named shell functions (definition to closing brace)."""
+    lines, inside, out = read(OPS).splitlines(), None, set()
+    for n, line in enumerate(lines, 1):
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\(\) \{", line)
+        if m:
+            inside = m.group(1) if m.group(1) in names else None
+        if inside:
+            out.add(n)
+        if line == "}":
+            inside = None
+    return out
+
+
 def check_i2_lifecycle_never_bootstraps_or_resumes():
+    # CDD-097 erratum E97-1 s.3(b)(2) / s.6: `app-tier-resume` only in the Resume workflow and the
+    # ops functions app_tier_whatif / app_tier_deploy_wait; `db-bootstrap` only in the read-only
+    # ops probe bootstrap_job_present; run_db_bootstrap and 001_create_roles nowhere.
+    resume_lines = _i2_ops_function_lines(("app_tier_whatif", "app_tier_deploy_wait"))
+    probe_lines = _i2_ops_function_lines(("bootstrap_job_present",))
     hits = []
     for path in list(WORKFLOWS.glob("*.yml")) + [OPS, LIFECYCLE / "lifecycle_cli.py", LIFECYCLE / "lifecycle_controller.py", LIFECYCLE / "ownership.py"]:
         for n, line in enumerate(read(path).splitlines(), 1):
-            if re.search(r"db-bootstrap|run_db_bootstrap|001_create_roles|app-tier-resume", line):
+            if re.search(r"run_db_bootstrap|001_create_roles", line):
+                hits.append(f"{path.name}:{n}")
+                continue
+            if "app-tier-resume" in line and not (path.name == "azure-lifecycle-resume.yml" or (path == OPS and n in resume_lines)):
+                hits.append(f"{path.name}:{n}")
+            if "db-bootstrap" in line and not (path == OPS and n in probe_lines):
                 hits.append(f"{path.name}:{n}")
     check("[STATIC] I2-A04-no-routine-path-executes-bootstrap-or-resume-template", not hits, "; ".join(hits) or
           "no workflow, ops script, CLI or controller references db-bootstrap or app-tier-resume (I3 wires Resume)")
@@ -1668,6 +1695,1416 @@ def check_i2_adversarial_mutations():
 ALL_I2 = [check_i2_bicep_builds, check_i2_static_contract, check_i2_lifecycle_never_bootstraps_or_resumes, check_i2_docs_contract,
           check_i2_local_recreation, check_i2_adversarial_mutations]
 ALL.extend(ALL_I2)
+
+
+
+# ===== CDD-097 AZCO-I3 (s.15.1) as amended by errata E97-1 (s.7 C-1..C-10) and E97-2 =====
+# Append-only I3 section. Every rule below is a pure function over an in-memory CORPUS
+# (ops script, lifecycle workflows, production Python modules, Bicep) so that the
+# permanent adversarial mutants (E97-1 C-9: 22; E97-2 s.3.2: 16) run the very same rules
+# against disposable in-memory copies. [STATIC] reads source; [SHIM] runs the real ops
+# and CLI against a local fake az. Nothing here is Azure-runtime evidence (I3-RT V5/V6).
+
+def _yaml_load(text: str):
+    import yaml
+    return yaml.safe_load(text)
+
+
+I3_FUNCTIONS = {  # E97-1 s.4: function -> (mutation kind, permitted write command paths, workflows)
+    "hibernation_delete_wait": ("i3_delete", {"containerapp delete", "containerapp job delete", "containerapp env delete"},
+                                {"azure-lifecycle-hibernate.yml"}),
+    "app_tier_deploy_wait": ("i3_deploy", {"deployment group create"}, {"azure-lifecycle-resume.yml"}),
+    "managed_certificate_create_wait": ("i3_cert_create", {"containerapp env certificate create"}, {"azure-lifecycle-resume.yml"}),
+    "managed_certificate_delete_wait": ("i3_cert_delete", {"containerapp env certificate delete"},
+                                        {"azure-lifecycle-hibernate.yml", "azure-lifecycle-resume.yml"}),
+    "hostname_add_wait": ("i3_hostname_add", {"containerapp hostname add"}, {"azure-lifecycle-resume.yml"}),
+    "acr_digest_lock_wait": ("i3_acr_lock", {"acr repository update"}, {"azure-lifecycle-hibernate.yml"}),
+    "migration_alert_set_wait": ("i3_alert_set", {"monitor metrics alert update"}, {"azure-lifecycle-hibernate.yml", "azure-lifecycle-resume.yml"}),
+}
+I1_WAIT_FUNCTIONS = {"postgres_start_wait", "postgres_stop_wait", "containerapp_start_wait", "containerapp_stop_wait", "_verify_job_start_wait",
+                     "containerapp_update_wait", "containerapp_job_update_wait", "containerapp_job_start_wait"}
+EVIDENCE_WRITERS = {"lifecycle_row_write": {"storage entity insert", "storage entity replace"},
+                    "heartbeat_post": {"rest"}, "manifest_blob_upload": {"storage blob upload"}}
+I3_KINDS = {kind for kind, _, _ in I3_FUNCTIONS.values()}
+I3_WORKFLOWS = ("azure-lifecycle-hibernate.yml", "azure-lifecycle-resume.yml", "azure-lifecycle-dns-gate.yml")
+READ_VERBS = {"show", "list", "query", "download", "list-versions", "what-if"}
+I3_PY_MODULES = ("lifecycle_controller.py", "lifecycle_cli.py", "ownership.py", "manifest.py", "hibernation_targets.py")
+I3_WF_PREFIX = "azure-lifecycle-"
+SANCTIONED_DISPATCH = {("mutate_with_ownership", '"$fn"'), ("_wait_for_state", '"$getter"')}
+BANNED_COMMAND_WORDS = {"eval", "alias", "unalias", "xargs", "perl", "ruby", "node", "nohup", "timeout", "watch", "env", "builtin",
+                        "command", "exec", "bash", "sh", "zsh", "chmod", "trap"}
+SHELL_KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "in", "case", "esac", "!", "{", "}", "time",
+                  "function", "select", "(", ")", "return", "local", "export", "declare", "readonly", "unset", "shift"}
+PY_DENY_IMPORTS = {"subprocess", "os", "socket", "urllib", "http", "requests", "ctypes", "importlib", "shutil", "asyncio", "multiprocessing",
+                   "pty", "pathlib", "builtins"}
+PY_DENY_CALLS = {"eval", "exec", "compile", "__import__", "getattr", "setattr", "delattr", "globals", "locals", "vars", "breakpoint", "input"}
+
+
+def i3_corpus() -> dict:
+    """The live I3 corpus (E97-1 s.7 scope) plus the Bicep the E97-2 rules read."""
+    return {"ops": read(OPS),
+            "wf": {wf.name: read(wf) for wf in LIFECYCLE_WORKFLOWS},
+            "all_wf": {wf.name: read(wf) for wf in sorted(WORKFLOWS.glob("*.yml"))},
+            "py": {n: read(LIFECYCLE / n) for n in I3_PY_MODULES},
+            "bicep": {p.name: read(p) for p in [INFRA / "lifecycle-main.bicep"] + sorted(MODULES.glob("*.bicep"))}}
+
+
+# ---- shell structure ------------------------------------------------------------
+
+def _open_state(text: str) -> bool:
+    """True while a quote, a $( or a ( opened in `text` is still open (stack model:
+    inside '...' nothing nests; inside "..." only $( nests)."""
+    stack, i = [], 0
+    while i < len(text):
+        c, top = text[i], (stack[-1] if stack else None)
+        if top == "'":
+            if c == "'":
+                stack.pop()
+        elif top == '"':
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                stack.pop()
+            elif text.startswith("$(", i):
+                stack.append("(")
+                i += 2
+                continue
+        else:
+            if c == "\\":
+                i += 2
+                continue
+            if c == "#" and not stack and (i == 0 or text[i - 1] in " \t"):
+                break
+            if c in "'\"":
+                stack.append(c)
+            elif c == "(":
+                stack.append("(")
+            elif c == ")" and stack:
+                stack.pop()
+        i += 1
+    return bool(stack)
+
+
+def _logical(src: str) -> tuple[list[tuple[int, str]], list[tuple[int, str, str, bool]]]:
+    """(logical lines with continuations, open quotes and open $( ) groups joined and
+    full-line comments dropped, heredocs as (line, header, body, quoted))."""
+    raw = src.splitlines()
+    lines, heredocs, i = [], [], 0
+    while i < len(raw):
+        line, start = raw[i], i + 1
+        while (line.rstrip().endswith("\\") or _open_state(line)) and i + 1 < len(raw):
+            i += 1
+            line = (line.rstrip()[:-1] + " " + raw[i].strip()) if line.rstrip().endswith("\\") else (line + "\n" + raw[i])
+        i += 1
+        if line.strip().startswith("#"):
+            continue
+        lines.append((start, line))
+        m = re.search(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1", line)
+        if m and "<<<" not in line[max(0, m.start() - 1):m.start() + 3]:
+            body = []
+            while i < len(raw) and raw[i].strip() != m.group(2):
+                body.append(raw[i])
+                i += 1
+            i += 1
+            heredocs.append((start, line, "\n".join(body), bool(m.group(1))))
+    return lines, heredocs
+
+
+def _ops_functions(src: str) -> dict[str, tuple[int, int, str]]:
+    """name -> (first line, last line, body) for every top-level `name() {` ... `}`."""
+    out, name, start, body = {}, None, 0, []
+    for n, line in enumerate(src.splitlines(), 1):
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\(\) \{(.*)$", line)
+        if m and name is None:
+            name, start, body = m.group(1), n, [line]
+            if m.group(2).rstrip().endswith("}") and m.group(2).count("{") < m.group(2).count("}") + 1:
+                out[name] = (start, n, line)
+                name = None
+            continue
+        if name is not None:
+            body.append(line)
+            if line == "}":
+                out[name] = (start, n, "\n".join(body))
+                name = None
+    return out
+
+
+def _function_at(funcs: dict, lineno: int) -> str | None:
+    for name, (a, b, _) in funcs.items():
+        if a <= lineno <= b:
+            return name
+    return None
+
+
+def _strip_case_patterns(line: str) -> str:
+    line = re.sub(r"(\bin\s+|;;\s*)\(?[^\s();|&]+(?:\|[^\s();|&]+)*\)", r"\1", line)
+    return re.sub(r"^(\s*)\(?(?:[^\s();|&]+(?:\|[^\s();|&]+)*)\)(\s|$)", r"\1\2", line) if re.match(
+        r"^\s*\(?[^\s();|&$\"']+(?:\|[^\s();|&$\"']+)*\)(\s|$)", line) else line
+
+
+def _commands(line: str) -> list[str]:
+    """Quote-aware split of one logical line into simple commands; the contents of
+    $( ... ) and backticks are returned as further commands."""
+    out, cur, i, q = [], [], 0, None
+    while i < len(line):
+        c = line[i]
+        if q:
+            cur.append(c)
+            if c == "\\" and q == '"' and i + 1 < len(line):
+                cur.append(line[i + 1])
+                i += 2
+                continue
+            if c == q:
+                q = None
+            elif q == '"' and line.startswith("$(", i):
+                depth, j = 1, i + 2
+                while j < len(line) and depth:
+                    depth += {"(": 1, ")": -1}.get(line[j], 0)
+                    j += 1
+                out += _commands(line[i + 2:j - 1])
+                cur.append(line[i + 1:j])
+                i = j
+                continue
+            i += 1
+            continue
+        if c in "'\"":
+            q = c
+            cur.append(c)
+        elif line.startswith("$'", i):
+            j = line.index("'", i + 2) + 1 if "'" in line[i + 2:] else len(line)
+            cur.append(line[i:j])
+            i = j
+            continue
+        elif line.startswith("$((", i):
+            depth, j = 2, i + 3
+            while j < len(line) and depth:
+                depth += {"(": 1, ")": -1}.get(line[j], 0)
+                j += 1
+            cur.append(line[i:j])
+            i = j
+            continue
+        elif line.startswith("$(", i) or line.startswith("<(", i):
+            depth, j = 1, i + 2
+            while j < len(line) and depth:
+                depth += {"(": 1, ")": -1}.get(line[j], 0)
+                j += 1
+            out += _commands(line[i + 2:j - 1])
+            cur.append(line[i:j])
+            i = j
+            continue
+        elif c == "`":
+            j = line.index("`", i + 1) + 1 if "`" in line[i + 1:] else len(line)
+            out += _commands(line[i + 1:j - 1])
+            cur.append(line[i:j])
+            i = j
+            continue
+        elif c == "\\" and i + 1 < len(line):
+            cur.append(line[i:i + 2])
+            i += 2
+            continue
+        elif c == "&" and (i > 0 and line[i - 1] in "<>" or line.startswith("&>", i)):
+            cur.append(c)
+        elif c in ";|&\n" or (c in "(){}" and (not cur or not "".join(cur).strip())):
+            if "".join(cur).strip():
+                out.append("".join(cur).strip())
+            cur = []
+            if c == "&" and line.startswith("&&", i) or c == "|" and line.startswith("||", i) or c == ";" and line.startswith(";;", i):
+                i += 1
+        elif c == "#" and (not cur or cur[-1] in " \t"):
+            break
+        else:
+            cur.append(c)
+        i += 1
+    if "".join(cur).strip():
+        out.append("".join(cur).strip())
+    return out
+
+
+def _words(cmd: str) -> list[str]:
+    """Raw words (quotes kept) of one simple command."""
+    words, cur, q, i = [], "", None, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if q == '"' and cmd.startswith("$(", i):
+            depth, j, qq = 1, i + 2, None
+            while j < len(cmd) and depth:
+                ch = cmd[j]
+                if qq:
+                    qq = None if ch == qq else qq
+                elif ch in "'\"":
+                    qq = ch
+                else:
+                    depth += {"(": 1, ")": -1}.get(ch, 0)
+                j += 1
+            cur += cmd[i:j]
+            i = j
+            continue
+        if q:
+            cur += c
+            if c == "\\" and q == '"' and i + 1 < len(cmd):
+                cur += cmd[i + 1]
+                i += 2
+                continue
+            if c == q:
+                q = None
+        elif c in "'\"":
+            q, cur = c, cur + c
+        elif cmd.startswith("$'", i):
+            j = cmd.index("'", i + 2) + 1 if "'" in cmd[i + 2:] else len(cmd)
+            cur += cmd[i:j]
+            i = j
+            continue
+        elif cmd.startswith(("$(", "<(", ">("), i):
+            depth, j, qq = 1, i + 2, None
+            while j < len(cmd) and depth:
+                ch = cmd[j]
+                if qq:
+                    qq = None if ch == qq else qq
+                elif ch in "'\"":
+                    qq = ch
+                else:
+                    depth += {"(": 1, ")": -1}.get(ch, 0)
+                j += 1
+            cur += cmd[i:j]
+            i = j
+            continue
+        elif c == "`":
+            j = cmd.index("`", i + 1) + 1 if "`" in cmd[i + 1:] else len(cmd)
+            cur += cmd[i:j]
+            i = j
+            continue
+        elif c == "\\" and i + 1 < len(cmd):
+            cur += cmd[i:i + 2]
+            i += 2
+            continue
+        elif c in " \t\n":
+            if cur:
+                words.append(cur)
+            cur = ""
+        else:
+            cur += c
+        i += 1
+    if cur:
+        words.append(cur)
+    return words
+
+
+REDIRECTION = re.compile(r"^[0-9]*(<<<|<<-?|>>|<>|>&|<&|&>|>|<)[0-9-]*$")
+
+
+def _command_word(cmd: str) -> tuple[str, list[str]]:
+    """The command word (after assignments, keywords and redirections) and its arguments."""
+    raw = _words(cmd)
+    words, i = [], 0
+    while i < len(raw):
+        w = raw[i]
+        if REDIRECTION.match(w):
+            i += 2 if re.fullmatch(r"[0-9]*(<<<|<<-?|>>|<>|>|<|&>)", w) else 1
+            continue
+        if re.match(r"^[0-9]*(>>|>|<)\S", w) and not w.startswith(("<(", ">(")):
+            i += 1
+            continue
+        words.append(w)
+        i += 1
+    if words and words[0] in ("case", "for", "select"):
+        return "", []
+    if words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\(\)", words[0]):
+        words = words[1:]
+    out, skipping = [], False
+    for w in words:  # array assignments NAME=( ... ) / NAME+=( ... ) are data, not commands
+        if skipping:
+            skipping = not w.endswith(")")
+            continue
+        if not out and re.match(r"^[A-Za-z_][A-Za-z0-9_]*\+?=\(", w):
+            skipping = not w.endswith(")")
+            continue
+        out.append(w)
+    words = out
+    while words and (words[0] in SHELL_KEYWORDS - {"return", "local", "export", "declare", "readonly", "unset", "shift"}
+                     or re.match(r"^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=", words[0])):
+        words = words[1:]
+    return (words[0], words[1:]) if words else ("", [])
+
+
+def _shell_units(corpus: dict):
+    """Yield (source, function-or-step, lineno, command) for every simple command of
+    the ops script and of every lifecycle workflow run block; and the heredocs."""
+    units, docs = [], []
+    funcs = _ops_functions(corpus["ops"])
+    lines, heredocs = _logical(corpus["ops"])
+    for n, line in lines:
+        for cmd in _commands(_strip_case_patterns(line)):
+            units.append(("ops", _function_at(funcs, n) or "<top>", n, cmd))
+    docs += [("ops", _function_at(funcs, n) or "<top>", n, header, body, quoted) for n, header, body, quoted in heredocs]
+    for name, text in corpus["wf"].items():
+        try:
+            doc = _yaml_load(text)
+        except Exception:  # an unparsable workflow is itself a violation
+            units.append((name, "<yaml>", 0, "UNPARSABLE"))
+            continue
+        for jname, job in (doc.get("jobs") or {}).items():
+            for si, step in enumerate(job.get("steps") or []):
+                if "run" not in step:
+                    continue
+                ref = f"{jname}#{si}"
+                lines, heredocs = _logical(step["run"])
+                for n, line in lines:
+                    for cmd in _commands(_strip_case_patterns(line)):
+                        units.append((name, ref, n, cmd))
+                docs += [(name, ref, n, header, body, quoted) for n, header, body, quoted in heredocs]
+    return units, docs
+
+
+AZ_CALL = re.compile(r"(?:^|(?<=[\s;|&(`]))az\s+")
+
+
+def _az_calls(cmd: str) -> list[tuple[str, str, str]]:
+    """(command path, verb, classification) of each az invocation in one simple command
+    (command position only: the command word itself)."""
+    word, args = _command_word(cmd)
+    if word != "az":
+        return []
+    path = []
+    for a in args:
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", a):
+            break
+        path.append(a)
+    p = " ".join(path)
+    verb = path[-1] if path else ""
+    if p == "rest":
+        method = args[args.index("--method") + 1].lower() if "--method" in args and args.index("--method") + 1 < len(args) else ""
+        return [(p, method, "READ" if method == "get" else "WRITE")]
+    return [(p, verb, "READ" if verb in READ_VERBS else "WRITE")]
+
+
+def i3_c1_violations(corpus: dict) -> list[str]:
+    """C-1: default-deny classification of every az invocation; WRITE only inside the
+    8 I1 wait functions, the 7 I3 functions or the closed evidence writers."""
+    units, _ = _shell_units(corpus)
+    allowed = I1_WAIT_FUNCTIONS | set(I3_FUNCTIONS) | set(EVIDENCE_WRITERS)
+    bad = []
+    for src, where, n, cmd in units:
+        w0 = _words(cmd)[:1]
+        if w0 and w0[0] not in ("az",) and re.search(r"(^|[\s;|&(])az\s+[a-z]", " ".join(_words(cmd))) and _command_word(cmd)[0] != "az":
+            pass  # az appearing as an argument (a string) is not an invocation; C-5 covers indirection
+        for path, verb, cls in _az_calls(cmd):
+            if cls != "WRITE":
+                continue
+            if src != "ops" or where not in allowed:
+                bad.append(f"{src}:{where}:{n} az {path} {verb}")
+            elif where in EVIDENCE_WRITERS:
+                ok = (path in EVIDENCE_WRITERS[where] or (where == "lifecycle_row_write" and path in ("storage entity insert", "storage entity replace")))
+                if where == "heartbeat_post":
+                    ok = path == "rest" and verb == "post" and "--resource \"https://monitor.azure.com\"" in cmd
+                if where == "manifest_blob_upload":
+                    ok = path == "storage blob upload" and '--container-name "manifests-$1"' in cmd and "--overwrite false" in cmd
+                if not ok:
+                    bad.append(f"ops:{where}:{n} az {path} {verb} is not this evidence writer's closed write")
+    return bad
+
+
+def i3_c2_violations(corpus: dict) -> list[str]:
+    """C-2: per-function write set, first statement, rc=2 mapping, no rest/curl/gh."""
+    funcs = _ops_functions(corpus["ops"])
+    bad = []
+    for fn, (kind, permitted, _) in I3_FUNCTIONS.items():
+        if fn not in funcs:
+            bad.append(f"{fn}: missing")
+            continue
+        start, end, body = funcs[fn]
+        lines = [ln for ln in body.splitlines()[1:] if ln.strip() and not ln.strip().startswith("#")]
+        if not lines or lines[0].strip() != f"_i3_require_guard {kind} || return 1":
+            bad.append(f"{fn}: first statement is not `_i3_require_guard {kind} || return 1`")
+        writes = set()
+        logical, _ = _logical(body)
+        for _, line in logical:
+            for cmd in _commands(_strip_case_patterns(line)):
+                for path, _verb, cls in _az_calls(cmd):
+                    if cls == "WRITE":
+                        writes.add(path)
+                        if not re.search(r"\|\|\s*return 2\s*$", line.rstrip()):
+                            bad.append(f"{fn}: a write does not map failure to return 2")
+                word = _command_word(cmd)[0]
+                if word in ("curl", "gh") or (word == "az" and _az_calls(cmd) and _az_calls(cmd)[0][0] == "rest"):
+                    bad.append(f"{fn}: {word} is forbidden in an I3 wait function")
+        if writes != permitted and not (fn == "hibernation_delete_wait" and writes == permitted):
+            bad.append(f"{fn}: write set {sorted(writes)} != {sorted(permitted)}")
+    acr = funcs.get("acr_digest_lock_wait", (0, 0, ""))[2]
+    if "--delete-enabled false --write-enabled false" not in acr or re.search(r"--(delete|write)-enabled\s+(true|\"\$)", acr):
+        bad.append("acr_digest_lock_wait: the lock attributes are not the literal false/false")
+    alert = funcs.get("migration_alert_set_wait", (0, 0, ""))[2]
+    if 'name="noetva-${MUT_ENV}-eus2-alert-migration-job-failed"' not in alert or alert.count("--name") != 2:
+        bad.append("migration_alert_set_wait: the alert is not exactly this environment's migration alert")
+    return bad
+
+
+def i3_c3_violations(corpus: dict) -> list[str]:
+    """C-3: each I3 function occurs only in its definition and as the 4th argument of
+    mutate_with_ownership with its 1:1 kind, in its workflow(s)."""
+    bad = []
+    texts = {"ops": corpus["ops"]} | {k: v for k, v in corpus["all_wf"].items()}
+    for fn, (kind, _, workflows) in I3_FUNCTIONS.items():
+        for src, text in texts.items():
+            for n, line in enumerate(text.splitlines(), 1):
+                if not re.search(rf"(?<![A-Za-z0-9_]){fn}(?![A-Za-z0-9_])", line) or line.strip().startswith("#"):
+                    continue
+                if src == "ops" and re.match(rf"^{fn}\(\) \{{", line):
+                    continue
+                m = re.search(r"mutate_with_ownership\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)", line)
+                if not m or m.group(4) != fn:
+                    bad.append(f"{src}:{n}: {fn} is not the 4th argument of mutate_with_ownership")
+                    continue
+                if m.group(2) != kind:
+                    bad.append(f"{src}:{n}: {fn} called with kind {m.group(2)} (expected {kind})")
+                if src == "ops" or src not in workflows:
+                    bad.append(f"{src}:{n}: {fn} invoked outside {sorted(workflows)}")
+    for name, text in corpus["all_wf"].items():
+        if name in ("azure-lifecycle-hibernate.yml", "azure-lifecycle-resume.yml"):
+            continue
+        for kind in I3_KINDS:
+            if re.search(rf"(?<![A-Za-z0-9_]){kind}(?![A-Za-z0-9_])", text):
+                bad.append(f"{name}: references the I3 kind {kind}")
+        for word in ("i3_protect_intent", "i3_protect_clear", "i3_unit_prepare"):
+            if word in text:
+                bad.append(f"{name}: references {word}")
+    return bad
+
+
+def _steps_with_logins(text: str):
+    """Per job: list of (index, step, active-login) in order. A login step guarded by
+    `matrix.unit.login == 'X'` is active only for steps guarded by the same unit login."""
+    doc = _yaml_load(text)
+    for jname, job in (doc.get("jobs") or {}).items():
+        logins, out = [], []
+        for si, step in enumerate(job.get("steps") or []):
+            unit = re.search(r"matrix\.unit\.login == '(\w+)'", str(step.get("if", "")))
+            if str(step.get("uses", "")).startswith("azure/login"):
+                m = re.search(r"NOETVA_(\w+)_CLIENT_ID", str((step.get("with") or {}).get("client-id", "")))
+                logins.append((m.group(1) if m else "?", unit.group(1) if unit else None))
+                continue
+            active = None
+            for who, only in logins:
+                if only is None or (unit and only == unit.group(1)):
+                    active = who
+            out.append((si, step, active))
+        yield jname, out
+
+
+I3_UNIT_LOGIN = {fn: "HIBERNATION" for fn in I3_FUNCTIONS} | {"containerapp_stop_wait": "LIFECYCLE", "containerapp_start_wait": "LIFECYCLE",
+                                                                 "postgres_start_wait": "LIFECYCLE", "verify_job_run": "VERIFY_EXEC"}
+
+
+def i3_c4_violations(corpus: dict) -> list[str]:
+    """C-4 (+ E97-2 s.2.3): guarded-unit step structure, active logins, and the
+    VERIFY_EXEC login pinned to exactly the two authorized Resume operations."""
+    bad = []
+    for name in ("azure-lifecycle-hibernate.yml", "azure-lifecycle-resume.yml"):
+        text = corpus["wf"].get(name)
+        if text is None:
+            bad.append(f"{name}: missing")
+            continue
+        for jname, steps in _steps_with_logins(text):
+            for pos, (si, step, login) in enumerate(steps):
+                run = str(step.get("run", ""))
+                called = [fn for fn in I3_UNIT_LOGIN if re.search(rf"(?<![A-Za-z0-9_]){fn}(?![A-Za-z0-9_])", run)
+                          and ("mutate_with_ownership" in run or fn == "verify_job_run")]
+                if not called:
+                    continue
+                before = [s for _, s, lg in steps[:pos] if lg == "LIFECYCLE" and ("i3_unit_prepare" in str(s.get("run", ""))
+                                                                                  or "i3_protect_intent" in str(s.get("run", "")))]
+                after = [s for _, s, lg in steps[pos + 1:] if lg == "LIFECYCLE" and "i3_protect_clear" in str(s.get("run", ""))]
+                if not before:
+                    bad.append(f"{name}:{jname}#{si}: no preceding protected-intent step under LIFECYCLE")
+                if not after:
+                    bad.append(f"{name}:{jname}#{si}: no following protected-clear step under LIFECYCLE")
+                for fn in called:
+                    if login != I3_UNIT_LOGIN[fn]:
+                        bad.append(f"{name}:{jname}#{si}: {fn} runs under {login}, not {I3_UNIT_LOGIN[fn]}")
+    resume = corpus["wf"].get("azure-lifecycle-resume.yml", "")
+    if resume:
+        for jname, steps in _steps_with_logins(resume):
+            for si, step, login in steps:
+                if login != "VERIFY_EXEC":
+                    continue
+                run = str(step.get("run", ""))
+                body = [c for _, ln in _logical(run)[0] for c in _commands(_strip_case_patterns(ln))]
+                words = {_command_word(c)[0] for c in body} - {"set", "source", ""}
+                if words - {"verify_job_run", "i3_verify_exec_can_read"} or (jname, bool(words)) not in {("bind", True), ("continue-access", True)}:
+                    bad.append(f"resume:{jname}#{si}: the VERIFY_EXEC login is used for {sorted(words) or 'nothing'} (only db-verify start and read)")
+    return bad
+
+
+def _sed_violations(args: list[str]) -> list[str]:
+    scripts = [a.strip("'\"") for a in args if not a.startswith("-")][:1] + [args[i + 1].strip("'\"") for i, a in enumerate(args[:-1]) if a == "-e"]
+    bad = []
+    for script in scripts:
+        for part in re.split(r"[;\n]", script):
+            part = part.strip()
+            if not part:
+                continue
+            if part[0] == "s" and len(part) > 1:
+                d = part[1]
+                pieces = re.split(rf"(?<!\\){re.escape(d)}", part[2:])
+                flags = pieces[2] if len(pieces) >= 3 else ""
+                if "e" in flags or "w" in flags:
+                    bad.append(f"sed s///{flags} executes or writes")
+            elif re.match(r"^[0-9$,/^ ]*[ewW]\b", part) or part[:1] in ("e", "w", "W"):
+                bad.append("sed e/w command")
+    return bad
+
+
+def _python_violations(code: str) -> list[str]:
+    """E97-2 s.3.1 rule 2: the AST deny rules for inline Python (default: data only)."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return [f"inline Python does not parse ({exc.msg})"]
+    bad = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            mods = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+            bad += [f"import {m}" for m in mods if m.split(".")[0] in PY_DENY_IMPORTS]
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in PY_DENY_CALLS:
+            bad.append(f"call {node.func.id}")
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "open":
+            mode = node.args[1] if len(node.args) > 1 else next((k.value for k in node.keywords if k.arg == "mode"), None)
+            if mode is not None and not (isinstance(mode, ast.Constant) and set(str(mode.value)) <= set("rbt")):
+                bad.append("open() in a write mode")
+        elif isinstance(node, ast.Attribute):
+            if node.attr.startswith("__"):
+                bad.append(f"dunder attribute {node.attr}")
+            if isinstance(node.value, ast.Name) and node.value.id == "sys" and node.attr not in ("argv", "stdin", "stdout", "stderr"):
+                bad.append(f"sys.{node.attr}")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and re.search(r"(^|[\s;|&(])(az|gh)\s+[a-z]", node.value):
+            bad.append("a string literal carries an az/gh command line")
+    return bad
+
+
+def i3_c5_violations(corpus: dict) -> list[str]:
+    """C-5 + E97-2 s.3.1: no indirection, no alias/eval, no runtime-generated or
+    unparsed code, literal command words, restricted interpreters and inline Python."""
+    units, docs = _shell_units(corpus)
+    funcs = _ops_functions(corpus["ops"])
+    bad = []
+    for src, where, n, cmd in units:
+        word, args = _command_word(cmd)
+        if not word:
+            continue
+        loc = f"{src}:{where}:{n}"
+        if (where, word) in SANCTIONED_DISPATCH and src == "ops":
+            continue
+        if not re.fullmatch(r"[A-Za-z_./\[][A-Za-z0-9_./:+@%\[\]-]*|\[\[?|\]\]?|\(\(?|\)\)?|:", word):
+            bad.append(f"{loc}: command word {word!r} is not a literal identifier")
+            continue
+        if word in BANNED_COMMAND_WORDS:
+            bad.append(f"{loc}: {word} is forbidden")
+        if word == "source" or word == ".":
+            if args != ["infra/azure/lifecycle/az_lifecycle_ops.sh"]:
+                bad.append(f"{loc}: source of anything but the ops script (generated or runtime script)")
+        if word == "find" and any(a in ("-exec", "-execdir", "-ok", "-delete") for a in args):
+            bad.append(f"{loc}: find -exec/-delete")
+        if word == "awk" and re.search(r"system\s*\(|\|\s*getline|print[f]?\s[^|]*\|", " ".join(args)):
+            bad.append(f"{loc}: awk executes a command")
+        if word == "sed":
+            bad += [f"{loc}: {v}" for v in _sed_violations(args)]
+        if word == "curl" and (any(a in ("-X", "--request", "-d", "--data", "--data-raw", "--data-binary", "-T", "--upload-file", "-F", "--form")
+                                   for a in args) or "management.azure.com" in cmd):
+            bad.append(f"{loc}: curl with a method/body or against ARM")
+        if word == "gh" and args[:1] == ["api"] and (any(a in ("-X", "--method", "-f", "-F", "--field", "--raw-field", "--input") for a in args)):
+            bad.append(f"{loc}: gh api with a method or fields")
+        if word == "python3":
+            if "-c" in args:
+                code = args[args.index("-c") + 1] if args.index("-c") + 1 < len(args) else ""
+                if not (code.startswith("'") and code.endswith("'")):
+                    bad.append(f"{loc}: python3 -c with a non-literal program")
+                else:
+                    bad += [f"{loc}: {v}" for v in _python_violations(code[1:-1])]
+            elif "-" in args:
+                pass  # heredoc program: checked below
+            elif not args or args[0] not in ('"$LIFECYCLE_DIR/lifecycle_cli.py"',):
+                bad.append(f"{loc}: python3 runs something other than lifecycle_cli.py or a checked inline program")
+        if word == "az" and _az_calls(cmd) and _az_calls(cmd)[0][0] in ("resource", "rest") and _az_calls(cmd)[0][2] == "WRITE" \
+                and _function_at(funcs, n) not in (I1_WAIT_FUNCTIONS | set(EVIDENCE_WRITERS)):
+            bad.append(f"{loc}: generic ARM write")
+    for src, where, n, header, body, quoted in docs:
+        loc = f"{src}:{where}:{n}"
+        interp = re.search(r"(?:^|[\s;|&(])(python3|python|bash|sh|perl|node|ruby)\b", header.split("<<")[0])
+        if interp and not quoted:
+            bad.append(f"{loc}: unquoted (expanding) heredoc fed to {interp.group(1)}")
+        if interp and interp.group(1) != "python3":
+            bad.append(f"{loc}: heredoc fed to {interp.group(1)}")
+        if interp and interp.group(1) == "python3":
+            bad += [f"{loc}: {v}" for v in _python_violations(body)]
+    for name, text in corpus["wf"].items():
+        try:
+            doc = _yaml_load(text)
+        except Exception:
+            continue
+        for job in (doc.get("jobs") or {}).values():
+            for step in job.get("steps") or []:
+                run = str(step.get("run", ""))
+                # A command substitution inside echo's argument never fails the step (errexit does
+                # not apply): a refused helper would become a silent skip. Assign first, then echo.
+                for m in re.finditer(r'^\s*echo\s+"[A-Za-z_]+=\$\(', run, re.MULTILINE) if name in I3_WORKFLOWS else ():
+                    bad.append(f"{name}: a step output masks a failing command substitution ({m.group(0).strip()[:40]})")
+                for m in re.finditer(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\(\)\s*\{(.*)$", run, re.MULTILINE):
+                    body = m.group(2) if m.group(2).rstrip().endswith("}") else run[m.end():run.find("\n}", m.end())]
+                    if any(cls == "WRITE" for c in _commands(body) for _, _, cls in _az_calls(c)):
+                        bad.append(f"{name}: a function defined in a run block ({m.group(1)}) contains an az WRITE")
+    return bad
+
+
+def i3_c6_violations(corpus: dict) -> list[str]:
+    """C-6: production Python cannot reach Azure; bootstrap only in EXCLUDED."""
+    bad = []
+    for name, src in corpus["py"].items():
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                mods = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+                bad += [f"{name}: import {m}" for m in mods if m.split(".")[0] in
+                        {"subprocess", "os", "socket", "urllib", "http", "requests", "ctypes", "importlib", "shutil", "asyncio"}]
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("eval", "exec", "compile", "__import__"):
+                bad.append(f"{name}: calls {node.func.id}")
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and "db-bootstrap" in node.value:
+                if name != "hibernation_targets.py" or node.value not in ("noetva-dev-eus2-db-bootstrap", "noetva-demo-eus2-db-bootstrap"):
+                    bad.append(f"{name}: 'db-bootstrap' outside the EXCLUDED constants")
+    tg_src = corpus["py"].get("hibernation_targets.py", "")
+    excl = re.search(r"^EXCLUDED = \{[\s\S]*?^\}", tg_src, re.MULTILINE)
+    if tg_src.count("db-bootstrap") != (excl.group(0).count("db-bootstrap") if excl else -1):
+        bad.append("hibernation_targets.py: 'db-bootstrap' outside the EXCLUDED block")
+    return bad
+
+
+def i3_c7_violations(corpus: dict) -> list[str]:
+    """C-7: bootstrap inertness (one read-only probe; output only to the E-1 refusal)."""
+    funcs = _ops_functions(corpus["ops"])
+    bad = []
+    probe = funcs.get("bootstrap_job_present")
+    for n, line in enumerate(corpus["ops"].splitlines(), 1):
+        if "db-bootstrap" in line and not line.strip().startswith("#") and _function_at(funcs, n) != "bootstrap_job_present":
+            bad.append(f"ops:{n}: db-bootstrap outside bootstrap_job_present")
+    if probe:
+        calls = [c for _, ln in _logical(probe[2])[0] for c in _commands(ln) if _command_word(c)[0] == "az"]
+        if len(calls) != 1 or not re.search(r"az containerapp job show .*--query id", calls[0]):
+            bad.append("bootstrap_job_present: its only az call must be `containerapp job show --query id`")
+    else:
+        bad.append("bootstrap_job_present: missing")
+    for src, text in [("ops", corpus["ops"])] + list(corpus["all_wf"].items()):
+        for n, line in enumerate(text.splitlines(), 1):
+            if "bootstrap_job_present" not in line or line.strip().startswith("#"):
+                continue
+            if src == "ops" and line.startswith("bootstrap_job_present() {"):
+                continue
+            if "mutate_with_ownership" in line or not (src == "azure-lifecycle-hibernate.yml" and re.search(r"bootstrap=\$\(bootstrap_job_present \"\$ENV_NAME\"\)", line)):
+                bad.append(f"{src}:{n}: bootstrap_job_present used outside the E-1 probe")
+        for n, line in enumerate(text.splitlines(), 1):
+            if "db-bootstrap" in line and re.search(r"\b(delete|start|create|update|restart|exec)\b", line) and src != "ops":
+                bad.append(f"{src}:{n}: db-bootstrap on a mutating line")
+    return bad
+
+
+def i3_c8_violations(corpus: dict) -> list[str]:
+    """C-8: the Resume template only in the Resume path."""
+    funcs = _ops_functions(corpus["ops"])
+    bad = []
+    for n, line in enumerate(corpus["ops"].splitlines(), 1):
+        if "app-tier-resume" in line and not line.strip().startswith("#") and _function_at(funcs, n) not in ("app_tier_whatif", "app_tier_deploy_wait"):
+            bad.append(f"ops:{n}: app-tier-resume outside app_tier_whatif/app_tier_deploy_wait")
+    for name, text in corpus["all_wf"].items():
+        if name == "azure-lifecycle-resume.yml":
+            continue
+        for word in ("app-tier-resume", "app_tier_whatif", "app_tier_deploy_wait"):
+            if word in text:
+                bad.append(f"{name}: references {word}")
+    return bad
+
+
+# ---- E97-2 rules -----------------------------------------------------------------
+
+def i3_g3_violations(corpus: dict) -> list[str]:
+    """E97-2 s.3.1.3: lc_json is the restricted evaluator; every literal lc_json
+    expression in the corpus validates under the frozen grammar."""
+    bad = []
+    funcs = _ops_functions(corpus["ops"])
+    body = funcs.get("lc_json", (0, 0, ""))[2]
+    if body.strip() != 'lc_json() { python3 "$LIFECYCLE_DIR/lifecycle_cli.py" json-eval "$1" "$2"; }':
+        bad.append("lc_json is not exactly the json-eval dispatch (restricted evaluator)")
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("i3_cli_for_static", LIFECYCLE / "lifecycle_cli.py")
+    import sys as _sys
+    _sys.path.insert(0, str(LIFECYCLE))
+    try:
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        _sys.path.remove(str(LIFECYCLE))
+    texts = [corpus["ops"]] + list(corpus["wf"].values())
+    pattern = re.compile(r"lc_json\s+(?:\"(?:[^\"\\]|\\.|\$\((?:[^()]|\([^()]*\))*\))*\"|\S+)\s+\"((?:[^\"\\]|\\.)*)\"")
+    for text in texts:
+        for m in pattern.finditer(text):
+            expr = re.sub(r"\$\{?[A-Za-z_0-9]+\}?", "x", m.group(1))
+            try:
+                mod.parse_expression(expr)
+            except mod.ExpressionRefused as exc:
+                bad.append(f"lc_json expression refused by the grammar: {exc}")
+    src = corpus["py"].get("lifecycle_cli.py", "")
+    tree = ast.parse(src)
+    calls = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    if calls & {"eval", "exec", "compile"}:
+        bad.append("lifecycle_cli.py calls eval/exec/compile")
+    return bad
+
+
+def _role_block(bicep: str, name: str) -> str:
+    i = bicep.find(f"resource {name} ")
+    if i < 0:
+        return ""
+    ends = [e for e in (bicep.find("\n}\n", i), bicep.find("\n}]\n", i)) if e >= 0]
+    return bicep[i:min(ends) + 3] if ends else bicep[i:]
+
+
+INVENTORY_ROLE_ACTIONS = {"subnetReader": "Microsoft.Network/virtualNetworks/subnets/read",
+                          "dnsLinkReader": "Microsoft.Network/privateDnsZones/virtualNetworkLinks/read",
+                          "secretMetadataReader": "Microsoft.KeyVault/vaults/secrets/read",
+                          "pgConfigReader": "Microsoft.DBforPostgreSQL/flexibleServers/configurations/read"}
+OPERATOR_INVENTORY_ACTIONS = ("Microsoft.Resources/subscriptions/resourceGroups/resources/read", "Microsoft.Consumption/budgets/read",
+                              "Microsoft.Authorization/policyAssignments/read")
+
+
+def i3_inventory_rbac_violations(corpus: dict) -> list[str]:
+    """E97-2 S-INV-1 / S-KV-1: exact P-1..P-7 actions and exact-scope assignments."""
+    bad = []
+    ident = corpus["bicep"].get("lifecycle-identity.bicep", "")
+    op = _role_block(ident, "lifecycleOperatorRole")
+    acts = [a for a in re.findall(r"'(Microsoft\.[^']+)'", op) if "@" not in a]
+    want = ["Microsoft.App/containerApps/read", "Microsoft.App/containerApps/start/action", "Microsoft.App/containerApps/stop/action",
+            "Microsoft.App/containerApps/revisions/read", "Microsoft.App/jobs/read", "Microsoft.App/jobs/executions/read",
+            "Microsoft.App/managedEnvironments/read", "Microsoft.DBforPostgreSQL/flexibleServers/read",
+            "Microsoft.DBforPostgreSQL/flexibleServers/start/action", "Microsoft.DBforPostgreSQL/flexibleServers/stop/action",
+            "Microsoft.Insights/eventtypes/values/read", "Microsoft.Resources/subscriptions/resourceGroups/read",
+            "Microsoft.Authorization/roleAssignments/read", "Microsoft.Authorization/roleDefinitions/read",
+            "Microsoft.ManagedIdentity/userAssignedIdentities/read", *OPERATOR_INVENTORY_ACTIONS]
+    if acts != want or "dataActions: []" not in op:
+        bad.append(f"lifecycleOperatorRole actions differ from CDD-095 s.10.3 + CDD-097 s.14 + E97-2 P-1/P-5/P-6: {acts}")
+    inv = ident[ident.find("var inventoryRoles"):ident.find("resource inventoryRole ")]
+    got = dict(re.findall(r"^  (\w+): \{[\s\S]*?action: '([^']+)'", inv, re.MULTILINE))
+    if got != INVENTORY_ROLE_ACTIONS:
+        bad.append(f"inventory roles differ from E97-2 P-2/P-3/P-4/P-7: {got}")
+    role = _role_block(ident, "inventoryRole")
+    if "actions: [r.value.action]" not in role or "dataActions: []" not in role or "notDataActions: []" not in role:
+        bad.append("an inventory role is not exactly one action with no data action")
+    all_ident = re.findall(r"'(Microsoft\.KeyVault/[^'@]+)'", "".join(corpus["bicep"].get(n, "") for n in
+                                                                  ("lifecycle-identity.bicep", "lifecycle-inventory-access.bicep", "hibernation-identity.bicep",
+                                                                   "verify-exec-identity.bicep", "dbverify-identity.bicep")))
+    if [a for a in all_ident if a != "Microsoft.KeyVault/vaults/secrets/read"] or re.search(r"'[^'\n]*(getSecret|readMetadata)[^'\n]*'", ident):
+        bad.append(f"S-KV-1: a Key Vault action other than secrets/read in an AZCO identity module: {all_ident}")
+    acc = corpus["bicep"].get("lifecycle-inventory-access.bicep", "")
+    assigns = re.findall(r"resource (\w+) 'Microsoft\.Authorization/roleAssignments@[^']+' = \{\n  scope: (\w+)\n[\s\S]*?roleDefinitionId: inventoryRoleIds\.(\w+), principalId: lifecyclePrincipalId", acc)
+    expected = {("subnetRead", "postgresSubnet", "subnetReader"), ("dnsLinkRead", "privateDnsLink", "dnsLinkReader"),
+                ("secretMetadataRead", "keyVault", "secretMetadataReader"), ("pgConfigRead", "postgresServer", "pgConfigReader")}
+    if set(assigns) != expected or acc.count("Microsoft.Authorization/roleAssignments@") != 4:
+        bad.append(f"lifecycle-inventory-access.bicep assignments are not exactly the four E97-2 s.4.9 rows: {assigns}")
+    names = {"postgresSubnet": "'${p}-vnet/snet-postgres'", "privateDnsZone": "'${p}.postgres.database.azure.com'",
+             "privateDnsLink": "'${p}-pg-dns-link'", "keyVault": "'${p}-kv'", "postgresServer": "'${p}-pg'"}
+    for res, name in names.items():
+        if not re.search(rf"resource {res} '[^']+' existing = \{{[\s\S]*?name: {re.escape(name)}", acc):
+            bad.append(f"lifecycle-inventory-access.bicep: {res} is not the exact existing resource {name}")
+    if "contains(['dev', 'demo'], environmentName)" not in acc or re.search(r"^resource \w+ '(?!Microsoft\.Authorization/roleAssignments)[^']+' = ", acc, re.MULTILINE):
+        bad.append("lifecycle-inventory-access.bicep: missing dev/demo guard or declares a non-assignment resource")
+    main = corpus["bicep"].get("lifecycle-main.bicep", "")
+    if main.count("modules/lifecycle-inventory-access.bicep") != 1 or "scope: resourceGroup('rg-noetva-${env}')" not in main.split("module inventoryAccess")[-1][:400]:
+        bad.append("lifecycle-main.bicep: the inventory module is not wired exactly once per environment RG")
+    vx = corpus["bicep"].get("verify-exec-identity.bicep", "")
+    files = re.search(r"var verifyWorkflowFiles = \[([\s\S]*?)\]", vx)
+    if not files or re.findall(r"'([^']+)'", files.group(1)) != ["azure-lifecycle-start.yml", "azure-lifecycle-stop.yml",
+                                                                 "azure-lifecycle-reconcile.yml", "azure-lifecycle-resume.yml"]:
+        bad.append("E97-2(a): verifyWorkflowFiles is not exactly start, stop, reconcile + resume")
+    return bad
+
+
+def i3_inventory_contract_violations(corpus: dict) -> list[str]:
+    """E97-2 S-KV-2 / S-INV-2 / S-INV-3 / S-PG-1."""
+    bad = []
+    texts = {"ops": corpus["ops"]} | corpus["wf"]
+    for name, text in texts.items():
+        for n, line in enumerate(text.splitlines(), 1):
+            if re.search(r"\baz keyvault (secret|key|certificate)\b|vault\.azure\.net|readMetadata", line) and not line.strip().startswith("#"):
+                bad.append(f"S-KV-2 {name}:{n}: Key Vault data plane is forbidden")
+    funcs = _ops_functions(corpus["ops"])
+    inv = "".join(funcs.get(f, (0, 0, ""))[2] for f in ("i3_inventory_observe_lifecycle", "i3_inventory_observe_hibernation", "_i3_arm_list",
+                                                         "i3_acr_locks_observe", "i3_pg_config_verify"))
+    if re.search(r"^\s*(echo|printf)\b(?!.*(::error::|>\s*\"\$|>>|\$\{?rows\}?\"?$))", inv, re.MULTILINE):
+        bad.append("S-INV-2: an inventory function prints something other than an error code")
+    arm = funcs.get("_i3_arm_list", (0, 0, ""))[2]
+    if "| lc_cli inventory-page --kind" not in arm or "nextLink" not in arm or "az rest --method get" not in arm:
+        bad.append("S-INV-2: ARM pages are not piped straight into the allowlist filter with nextLink exhaustion")
+    import sys as _sys
+    _sys.path.insert(0, str(LIFECYCLE))
+    try:
+        import manifest as _mf  # noqa: PLC0415
+        pg = read(MODULES / "postgresql.bicep")
+        for name, value in _mf.PG_GOVERNED_CONFIGURATION.items():
+            if not re.search(rf"name: '{re.escape(name)}'\s*\n\s*properties: \{{\s*\n\s*value: '{re.escape(value)}'", pg):
+                bad.append(f"S-PG-1: {name} differs from postgresql.bicep")
+    finally:
+        _sys.path.remove(str(LIFECYCLE))
+    plan = funcs.get("i3_plan_units", (0, 0, ""))[2]
+    order = [m.group(1) for m in re.finditer(r'"kind": "(\w+)"', plan)]
+    try:
+        if not (order.index("pg_start") < order.index("pg_config_check") < order.index("verify_job_start") < order.index("app_start")):
+            bad.append("S-INV-3: the P-7 check is not after pg_start and before verify_job_start / app_start")
+    except ValueError:
+        bad.append("S-INV-3: the P-7 unit is missing from the bind plan")
+    ctrl = corpus["py"].get("lifecycle_controller.py", "")
+    if 'mutation_kind == "verify_job_start" and (not operation_id or row.pg_config_verified_operation_id != operation_id)' not in ctrl:
+        bad.append("S-INV-3: the verify_job_start guard does not require THIS Resume's P-7 record")
+    resume = corpus["wf"].get("azure-lifecycle-resume.yml", "")
+    begin = resume[resume.find("  begin:"):resume.find("  deploy:")]
+    marks = [begin.find(f) for f in ('i3_inventory_observe_lifecycle "', 'i3_inventory_observe_hibernation "', 'i3_inventory_recompute "',
+                                     'lifecycle_transition "$ENV_NAME" RESUME_RECREATING_ENVIRONMENT')]
+    if -1 in marks or marks != sorted(marks):
+        bad.append("E-10: Resume does not recompute the inventory before any deployment")
+    hib = corpus["wf"].get("azure-lifecycle-hibernate.yml", "")
+    if "i3_inventory_observe_lifecycle" not in hib or "i3_inventory_observe_hibernation" not in hib or "inventory: {LIFECYCLE" not in hib:
+        bad.append("E-10: Hibernate does not capture both inventory parts into the manifest")
+    for name, need in (("azure-lifecycle-resume.yml", ("attestations: read", "deployments: read")),
+                       ("azure-lifecycle-dns-gate.yml", ("attestations: read",)), ("azure-lifecycle-attest.yml", ("attestations: read",))):
+        text = corpus["wf"].get(name, "")
+        bad += [f"O-2/O-5 {name}: missing permission {p}" for p in need if p not in text]
+    gate = corpus["wf"].get("azure-lifecycle-dns-gate.yml", "")
+    if 'if [ "$kind" = RESUME ]; then i3_attestation_verify' not in gate:
+        bad.append("O-2: the DNS gate does not re-verify the attestation for a Resume continuation")
+    if "probe-deployment-check" not in funcs.get("i3_probe_check", (0, 0, ""))[2]:
+        bad.append("O-5: the probe run is not bound through the deployments API")
+    return bad
+
+
+I3_RULES = [("C-1", i3_c1_violations), ("C-2", i3_c2_violations), ("C-3", i3_c3_violations), ("C-4", i3_c4_violations),
+            ("C-5", i3_c5_violations), ("C-6", i3_c6_violations), ("C-7", i3_c7_violations), ("C-8", i3_c8_violations),
+            ("G-3", i3_g3_violations), ("S-INV-1/S-KV-1", i3_inventory_rbac_violations),
+            ("S-KV-2/S-INV-2/S-INV-3/S-PG-1/O-2/O-5", i3_inventory_contract_violations)]
+
+
+def _i1_corpus() -> dict | None:
+    """The unmodified I1 corpus at origin/main (C-1 must pass on it)."""
+    try:
+        files = subprocess.run(["git", "ls-tree", "--name-only", "origin/main", ".github/workflows/"], capture_output=True, text=True,
+                               cwd=REPO, check=True).stdout.split()
+        show = lambda p: subprocess.run(["git", "show", f"origin/main:{p}"], capture_output=True, text=True, cwd=REPO, check=True).stdout  # noqa: E731
+        wf = {Path(p).name: show(p) for p in files if Path(p).name.startswith(I3_WF_PREFIX)}
+        return {"ops": show("infra/azure/lifecycle/az_lifecycle_ops.sh"), "wf": wf, "all_wf": wf, "py": {}, "bicep": {}}
+    except (subprocess.CalledProcessError, OSError):
+        return None
+
+
+def check_i3_static_controls():
+    corpus = i3_corpus()
+    for label, rule in I3_RULES:
+        try:
+            v = rule(corpus)
+        except Exception as exc:  # a crashing rule is a failing rule
+            v = [f"{type(exc).__name__}: {exc}"]
+        check(f"[STATIC] I3-{label}", not v, "; ".join(v[:6]) + (f" (+{len(v) - 6})" if len(v) > 6 else "") if v else "holds")
+    i1 = _i1_corpus()
+    check("[STATIC] I3-C-1-passes-on-the-unmodified-I1-corpus", i1 is not None and not i3_c1_violations(i1),
+          "; ".join(i3_c1_violations(i1)[:4]) if i1 else "origin/main unavailable")
+
+
+# ---- C-9 + E97-2 s.3.2: permanent adversarial mutants (disposable in-memory copies) ----
+
+def _copy(corpus: dict) -> dict:
+    return json.loads(json.dumps(corpus))
+
+
+def _ops_append(lines: str):
+    def mutate(c):
+        c["ops"] += f"\ni3_mutant_probe() {{\n{lines}\n}}\n"
+        return c
+    return mutate
+
+
+def _ops_replace(old: str, new: str, count: int = 1):
+    def mutate(c):
+        if old not in c["ops"]:
+            raise ValueError(f"stale anchor: {old[:50]}")
+        c["ops"] = c["ops"].replace(old, new, count)
+        return c
+    return mutate
+
+
+def _wf_replace(name: str, old: str, new: str):
+    def mutate(c):
+        if old not in c["wf"][name]:
+            raise ValueError(f"stale anchor in {name}: {old[:50]}")
+        c["wf"][name] = c["all_wf"][name] = c["wf"][name].replace(old, new, 1)
+        return c
+    return mutate
+
+
+def _wf_add_step(name: str, run: str):
+    def mutate(c):
+        import yaml
+        doc = yaml.safe_load(c["wf"][name])
+        job = next(iter(doc["jobs"].values()))
+        job["steps"].append({"name": "mutant", "run": run})
+        c["wf"][name] = c["all_wf"][name] = yaml.safe_dump(doc, sort_keys=False)
+        return c
+    return mutate
+
+
+def _py_replace(name: str, old: str, new: str):
+    def mutate(c):
+        if old not in c["py"][name]:
+            raise ValueError(f"stale anchor in {name}")
+        c["py"][name] = c["py"][name].replace(old, new, 1)
+        return c
+    return mutate
+
+
+ALERT_CALL = 'MUT_EXPECTED="$ENABLED" mutate_with_ownership "$ENV_NAME" i3_alert_set "$TARGET" migration_alert_set_wait "$RG" "$ENABLED"'
+E971_MUTANTS = [
+    *[(f"C9-01-direct-call-{fn}", _ops_append(f'  {fn} "$RG" x y')) for fn in I3_FUNCTIONS],
+    ("C9-02-wrong-kind", _wf_replace("azure-lifecycle-hibernate.yml", 'mutate_with_ownership "$ENV_NAME" i3_delete "$TARGET" hibernation_delete_wait',
+                                     'mutate_with_ownership "$ENV_NAME" i3_cert_delete "$TARGET" hibernation_delete_wait')),
+    ("C9-03-called-from-start", _wf_add_step("azure-lifecycle-start.yml",
+                                             'source infra/azure/lifecycle/az_lifecycle_ops.sh\nmutate_with_ownership "$ENV_NAME" i3_delete "$T" hibernation_delete_wait "$RG" app x\n')),
+    ("C9-04-eighth-write-function", _ops_replace("\nlc_cli() {", "\ni3_extra_wait() {\n  az containerapp delete --resource-group x --name y --yes --output none || return 2\n}\n\nlc_cli() {")),
+    ("C9-05-alias", _ops_append("  alias azd='az containerapp delete'")),
+    ("C9-06-eval", _ops_append('  eval "az containerapp delete --name x --yes"')),
+    ("C9-07-bash-c", _ops_append("  bash -c 'az containerapp delete --name x --yes'")),
+    ("C9-08-variable-az", _ops_append('  $AZ containerapp delete --name x --yes')),
+    ("C9-09-resource-delete", _ops_append("  az resource delete --ids /x || return 2")),
+    ("C9-10-rest-delete", _ops_append('  az rest --method delete --url "https://management.azure.com/x" || return 2')),
+    ("C9-11-curl-delete", _ops_append('  curl -X DELETE "https://management.azure.com/x"')),
+    ("C9-12-gh-api-delete", _ops_append("  gh api -X DELETE repos/x/y")),
+    ("C9-13-subprocess-in-manifest", _py_replace("manifest.py", "import hashlib\n", "import hashlib\nimport subprocess\n")),
+    ("C9-14-inline-workflow-write", _wf_add_step("azure-lifecycle-hibernate.yml", "az containerapp delete --resource-group x --name y --yes --output none\n")),
+    ("C9-15-workflow-mutating-function", _wf_add_step("azure-lifecycle-resume.yml",
+                                                      "zap() {\n  az containerapp env delete --resource-group x --name y --yes --output none\n}\nzap\n")),
+    ("C9-16-bootstrap-delete", _wf_add_step("azure-lifecycle-hibernate.yml",
+                                            "az containerapp job delete --resource-group x --name noetva-dev-eus2-db-bootstrap --yes --output none\n")),
+    ("C9-17-bootstrap-probe-as-target", _wf_replace("azure-lifecycle-hibernate.yml", 'bootstrap=$(bootstrap_job_present "$ENV_NAME")',
+                                                    'bootstrap=$(bootstrap_job_present "$ENV_NAME")\n          mutate_with_ownership "$ENV_NAME" i3_delete "$(bootstrap_job_present "$ENV_NAME")" hibernation_delete_wait "$RG" job x')),
+    ("C9-18-resume-template-in-start", _wf_add_step("azure-lifecycle-start.yml", "echo app-tier-resume\n")),
+    ("C9-19-guard-removed", _ops_replace("  _i3_require_guard i3_delete || return 1\n", "")),
+    ("C9-20-return-2-removed", _ops_replace('az containerapp hostname add --resource-group "$rg" --name "$app" --hostname "$host" --output none || return 2',
+                                            'az containerapp hostname add --resource-group "$rg" --name "$app" --hostname "$host" --output none')),
+    ("C9-21-unlock", _ops_replace("--delete-enabled false --write-enabled false", "--delete-enabled true --write-enabled false")),
+    ("C9-22-other-alert", _ops_replace('name="noetva-${MUT_ENV}-eus2-alert-migration-job-failed"', 'name="noetva-${MUT_ENV}-eus2-alert-pg-storage"')),
+]
+E972_MUTANTS = [
+    ("B-01-heredoc-subprocess", _ops_replace("d, sub, cicd, verify_exec, env = sys.argv[1:]", "import subprocess\nd, sub, cicd, verify_exec, env = sys.argv[1:]")),
+    ("B-02-dunder-import-system", _ops_replace("d, sub, cicd, verify_exec, env = sys.argv[1:]", "__import__('os').system('true')\nd, sub, cicd, verify_exec, env = sys.argv[1:]")),
+    ("B-03-eval-exec-compile", _ops_replace("d, sub, cicd, verify_exec, env = sys.argv[1:]", "eval('1')\nd, sub, cicd, verify_exec, env = sys.argv[1:]")),
+    ("B-04-unquoted-heredoc", _ops_replace("<<'PYEOF' > \"$out\" || return 1", "<<PYEOF > \"$out\" || return 1")),
+    ("B-05-script-file-executed", _ops_append("  echo 'az containerapp delete --name x --yes' > \"$RUNNER_TEMP/x.sh\"\n  bash \"$RUNNER_TEMP/x.sh\"")),
+    ("B-06-az-string-in-python", _ops_replace("d, sub, cicd, verify_exec, env = sys.argv[1:]", "CMD = 'az containerapp delete --name x'\nd, sub, cicd, verify_exec, env = sys.argv[1:]")),
+    ("B-07-lc_json-import", _ops_append("  lc_json \"$x\" \"__import__('os').system('true')\"")),
+    ("B-08-lc_json-dunder", _ops_append("  lc_json \"$x\" \"d.__class__\"")),
+    ("B-09-lc_json-plain-eval", _ops_replace('lc_json() { python3 "$LIFECYCLE_DIR/lifecycle_cli.py" json-eval "$1" "$2"; }',
+                                             "lc_json() { python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); print(eval(sys.argv[2]))' \"$1\" \"$2\"; }")),
+    ("B-10-awk-system", _ops_append("  awk 'BEGIN{system(\"az containerapp delete --name x --yes\")}'")),
+    ("B-11-sed-e", _ops_append("  echo x | sed -e 's/x/az containerapp delete --name y/e'")),
+    ("B-12-perl-e", _ops_append("  perl -e 'system(\"az containerapp delete\")'")),
+    ("B-13-find-exec", _ops_append("  find . -name x -exec az containerapp delete --name y --yes \\;")),
+    ("B-14-quoted-command-word", _ops_append('  "a"z containerapp delete --name x --yes')),
+    ("B-15-ansi-c-command-word", _ops_append("  $'\\x61z' containerapp delete --name x --yes")),
+    ("B-16-timeout-wrapper", _ops_append("  timeout 60 az containerapp delete --name x --yes")),
+]
+
+
+def _rejections(corpus: dict) -> list[str]:
+    out = []
+    for label, rule in I3_RULES:
+        try:
+            if rule(corpus):
+                out.append(label)
+        except Exception as exc:  # a mutant that crashes a rule is detected (fail-closed)
+            out.append(f"{label}!{type(exc).__name__}")
+    return out
+
+
+def check_i3_adversarial_mutants():
+    base = i3_corpus()
+    clean = _rejections(base)
+    check("[STATIC] I3-mutants-baseline-clean", not clean, f"rules failing on the unmutated corpus: {clean}" if clean else "no rule fails before mutation")
+    for mutants in (E971_MUTANTS, E972_MUTANTS):
+        for label, mutate in mutants:
+            try:
+                mutated = mutate(_copy(base))
+            except ValueError as exc:
+                check(f"[STATIC] I3-mutant-{label}", False, f"mutation did not apply ({exc})")
+                continue
+            hit = _rejections(mutated)
+            check(f"[STATIC] I3-mutant-{label}", bool(hit), f"rejected by {', '.join(hit)}" if hit else "NOT rejected")
+    items = {label.split("-direct-call-")[0] for label, _ in E971_MUTANTS}
+    check("[STATIC] I3-mutant-counts", len(items) == 22 and len(E972_MUTANTS) == 16,
+          f"E97-1 C-9 items {len(items)} (22 required; item 1 covers all 7 functions); E97-2 {len(E972_MUTANTS)} (16 required)")
+
+
+# ---- C-10 + E97-2: runtime refusal against the fake az (SHIM) -------------------------
+# The I1 FAKE_AZ is reused unchanged; I3 commands are served by a handler block that
+# runs BEFORE it (a disposable composed copy in the temp dir).
+
+I3_FAKE_PREFIX = r'''
+if True:
+    i3 = world.setdefault("i3", {"deleted": [], "inventory": {}, "params": {}, "pages": {}})
+    def gone(name):
+        if name in i3["deleted"]:
+            print("(ResourceNotFound) The resource was not found.", file=sys.stderr); sys.exit(3)
+    if a[:2] == ["containerapp", "delete"] or a[:3] in (["containerapp", "job", "delete"], ["containerapp", "env", "delete"]):
+        name = opt("--name")
+        mutate("i3_delete", lambda: i3["deleted"].append(name))
+    if a[:2] == ["containerapp", "show"] or a[:3] in (["containerapp", "job", "show"], ["containerapp", "env", "show"]):
+        gone(opt("--name") or opt("-n"))
+        if a[1] == "env" and "provisioningState" in q:
+            print("Succeeded"); sys.exit(0)
+    if a[:2] == ["account", "show"]:
+        print("00000000-0000-0000-0000-00000000c0de"); sys.exit(0)
+    if a[:4] == ["postgres", "flexible-server", "parameter", "show"]:
+        v = i3["params"].get(opt("--name"))
+        if v is None:
+            print("(ResourceNotFound)", file=sys.stderr); sys.exit(3)
+        print(v); sys.exit(0)
+    if a[:3] == ["rest", "--method", "get"]:
+        page = i3["pages"].get(opt("--url"))
+        if page is None:
+            print("(AuthorizationFailed)", file=sys.stderr); sys.exit(1)
+        print(json.dumps(page)); sys.exit(0)
+    inv = i3["inventory"]
+    for key, path in (("group", ["group", "show"]), ("listing", ["resource", "list"]), ("policy", ["policy", "assignment", "show"])):
+        if a[:len(path)] == path and key in inv:
+            print(json.dumps(inv[key])); sys.exit(0)
+    if a[:4] == ["network", "vnet", "subnet", "show"] and "subnets" in inv:
+        print(json.dumps(inv["subnets"][opt("--name")])); sys.exit(0)
+    if a[:5] == ["network", "private-dns", "link", "vnet", "show"] and "link" in inv:
+        print(json.dumps(inv["link"])); sys.exit(0)
+    if a[:2] == ["identity", "show"] and "identities" in inv:
+        print(json.dumps(inv["identities"][opt("--name")])); sys.exit(0)
+    if a[:3] == ["monitor", "diagnostic-settings", "show"] and "diagnostics" in inv:
+        print(json.dumps(inv["diagnostics"]["keyVault" if "KeyVault" in opt("--resource") else "registry"])); sys.exit(0)
+'''
+
+
+def _i3_fake_az() -> str:
+    anchor = 'q = opt("--query") or ""\n'
+    assert FAKE_AZ.count(anchor) == 1
+    return FAKE_AZ.replace(anchor, anchor + I3_FAKE_PREFIX, 1)
+
+
+I3_MKROW = r'''
+import json, sys
+from datetime import datetime, timedelta, timezone
+sys.path.insert(0, sys.argv[1])
+import lifecycle_cli as cli, ownership as own
+from lifecycle_controller import LifecycleRow, LifecycleState
+kind, what = sys.argv[2], sys.argv[3]
+fields = json.loads(sys.argv[4]) if len(sys.argv) > 4 else {}
+now = datetime.now(timezone.utc)
+if kind == "owner":
+    o = own.acquire(own.Ownership(), operation_id=fields["op"], kind=own.OwnerKind(what), actor="shim", run_id="1", run_attempt="1", now=now)
+    e = own.to_entity(o); e.update(PartitionKey="noetva", RowKey="ownership", etag='W/"1"'); print(json.dumps(e)); raise SystemExit
+row = LifecycleRow(environment="dev", state=LifecycleState(what), etag='W/"1"', **fields)
+e = cli.row_to_entity(row); e.update(PartitionKey="noetva", RowKey="state", etag='W/"1"')
+print(json.dumps({k: v for k, v in e.items() if v is not None}))
+'''
+
+I3_SHIM = r'''
+set -uo pipefail
+source "%(ops)s"
+set +e
+export NOETVA_LIFECYCLE_ACTOR=i3shim NOETVA_POLL_SECONDS=1 RUNNER_TEMP="$FAKE_TABLE_DIR/../runner"
+mkdir -p "$RUNNER_TEMP"
+lifecycle_sleep() { :; }
+result() { echo "RESULT $1 $2"; }
+T="$FAKE_TABLE_DIR/noetvalifecycledev"; O="$FAKE_TABLE_DIR/noetvaownershipdev"; mkdir -p "$T" "$O"
+OP=11111111-2222-4333-8444-555555555555
+mk() { python3 -I "%(mkrow)s" "%(lifecycle)s" "$@"; }
+world() { echo "$1" > "$FAKE_TABLE_DIR/world.json"; }
+SEED_BROKEN=0
+seed() {  # seed <owner-kind> <state> [state-fields-json]
+  local fields='{}'
+  [ -n "${3:-}" ] && fields=$3
+  rm -f "${T:?}"/*.json "${O:?}"/*.json; : > "$FAKE_TABLE_DIR/calls.log"
+  mk owner "$1" "{\"op\":\"$OP\"}" > "$O/noetva-ownership.json"
+  export NOETVA_OPERATION_ID=$OP NOETVA_FENCING_TOKEN=$(jq -r .fencingToken "$O/noetva-ownership.json") NOETVA_OPERATION_KIND=$1
+  mk state "$2" "$(jq -c --arg op "$OP" --arg k "$1" --arg t "$NOETVA_FENCING_TOKEN" '. + {operation_id: $op, last_operation_kind: $k, protected_fence_token: $t, hibernation_generation: "4"}' <<<"$fields")" > "$T/noetva-state.json"
+  # a scenario whose seed did not take would pass refusals vacuously: fail the suite instead
+  [ "$(jq -r .state "$T/noetva-state.json" 2>/dev/null)" = "$2" ] && [ "$(jq -r .ownerKind "$O/noetva-ownership.json" 2>/dev/null)" = "$1" ] || SEED_BROKEN=1
+}
+azcalls() { grep -c -E "^(containerapp (delete|job delete|env delete|env certificate (create|delete)|hostname add)|deployment group create|acr repository update|monitor metrics alert update)" "$FAKE_TABLE_DIR/calls.log" || true; }
+state_field() { jq -r ".$1 // \"\"" "$T/noetva-state.json"; }
+own_field() { jq -r ".$1 // \"\"" "$O/noetva-ownership.json"; }
+STOPPED='{"pg":{"noetva-dev-eus2-pg":"Stopped"},"apps":{"noetva-dev-eus2-frontend":{"runningStatus":"Stopped","image":"i","provisioningState":"Succeeded"},"noetva-dev-eus2-backend":{"runningStatus":"Stopped","image":"i","provisioningState":"Succeeded"}},"jobs":{},"activity":[],"delayed":[]}'
+READY_PG='{"pg":{"noetva-dev-eus2-pg":"Ready"},"apps":{},"jobs":{},"activity":[],"delayed":[]}'
+TGT=/subscriptions/00000000-0000-0000-0000-00000000c0de/resourceGroups/rg-noetva-dev/providers/Microsoft.App/containerApps/noetva-dev-eus2-backend
+
+# C-10-1/2: a direct call of each I3 function, or a wrong kind, never reaches Azure
+world "$STOPPED"; seed HIBERNATE HIBERNATE_DELETING_APPLICATION_TIER
+R=PASS
+for fn in hibernation_delete_wait app_tier_deploy_wait managed_certificate_create_wait managed_certificate_delete_wait hostname_add_wait acr_digest_lock_wait migration_alert_set_wait; do
+  "$fn" rg-noetva-dev app noetva-dev-eus2-backend >/dev/null 2>&1 && R=FAIL
+  MUT_I3_GUARDED=m MUT_ID=m MUT_KIND=i3_wrong "$fn" rg-noetva-dev app noetva-dev-eus2-backend >/dev/null 2>&1 && R=FAIL
+done
+[ "$(azcalls)" = 0 ] || R=FAIL
+result c10-direct-or-wrong-kind-call-issues-nothing "$R"
+
+# C-10-3: no protected intent -> the guard refuses, nothing is issued, no ownership intent
+world "$STOPPED"; seed HIBERNATE HIBERNATE_DELETING_APPLICATION_TIER
+mutate_with_ownership dev i3_delete "$TGT" hibernation_delete_wait rg-noetva-dev app noetva-dev-eus2-backend >/dev/null 2>&1; rc=$?
+[ "$rc" = 1 ] && [ "$(azcalls)" = 0 ] && [ -z "$(own_field pendingMutationId)" ] && result c10-missing-protected-intent-refused PASS || result c10-missing-protected-intent-refused FAIL
+
+# C-10-4: a mismatched protected fence refuses the intent and the mutation
+world "$STOPPED"; seed HIBERNATE HIBERNATE_DELETING_APPLICATION_TIER
+jq '.protectedFenceToken = "999"' "$T/noetva-state.json" > "$T/x" && mv "$T/x" "$T/noetva-state.json"
+R=PASS
+i3_protect_intent dev i3_delete "$TGT" >/dev/null 2>&1 && R=FAIL
+mutate_with_ownership dev i3_delete "$TGT" hibernation_delete_wait rg-noetva-dev app noetva-dev-eus2-backend >/dev/null 2>&1 && R=FAIL
+[ "$(azcalls)" = 0 ] || R=FAIL
+result c10-mismatched-fence-refused "$R"
+
+# C-10-5: an i3 kind under a non-I3 owner is refused
+world "$STOPPED"; seed START STARTING_DATABASE
+R=PASS
+mutate_with_ownership dev i3_delete "$TGT" hibernation_delete_wait rg-noetva-dev app noetva-dev-eus2-backend >/dev/null 2>&1 && R=FAIL
+[ "$(azcalls)" = 0 ] || R=FAIL
+result c10-i3-kind-under-i1-owner-refused "$R"
+
+# C-10-6: i3_deploy with PostgreSQL Ready is refused (at the intent and, freshly, at the guard)
+world "$READY_PG"; seed RESUME RESUME_RECREATING_ENVIRONMENT
+R=PASS
+i3_protect_intent dev i3_deploy azco-resume-dev-g4-none >/dev/null 2>&1 && R=FAIL
+world "$STOPPED"; i3_protect_intent dev i3_deploy azco-resume-dev-g4-none >/dev/null 2>&1 || R=FAIL
+world "$READY_PG"
+mutate_with_ownership dev i3_deploy azco-resume-dev-g4-none app_tier_deploy_wait rg-noetva-dev d p m None >/dev/null 2>&1 && R=FAIL
+[ "$(azcalls)" = 0 ] || R=FAIL
+result c10-r-iso-1-deploy-with-postgres-ready-refused "$R"
+
+# guarded unit, normal path: protected intent -> guard -> delete -> outcome -> protected clear
+world "$STOPPED"; seed HIBERNATE HIBERNATE_DELETING_APPLICATION_TIER
+R=PASS
+i3_protect_intent dev i3_delete "$TGT" >/dev/null 2>&1 || R=FAIL
+mutate_with_ownership dev i3_delete "$TGT" hibernation_delete_wait rg-noetva-dev app noetva-dev-eus2-backend >/dev/null 2>&1 || R=FAIL
+grep -q "^containerapp delete .*noetva-dev-eus2-backend" "$FAKE_TABLE_DIR/calls.log" || R=FAIL
+[ -z "$(own_field pendingMutationId)" ] && [ "$(own_field condition)" = CLEAR ] || R=FAIL
+[ -n "$(state_field protectedPendingMutation)" ] || R=FAIL
+i3_protect_clear dev >/dev/null 2>&1 || R=FAIL
+[ -z "$(state_field protectedPendingMutation)" ] || R=FAIL
+result i3-guarded-unit-normal-path "$R"
+
+# unknown outcome: accepted then lost -> OUTCOME_UNKNOWN, both intents kept, clear refused
+world "$STOPPED"; seed HIBERNATE HIBERNATE_DELETING_APPLICATION_TIER
+i3_protect_intent dev i3_delete "$TGT" >/dev/null 2>&1
+FAKE_FAIL_AFTER_ACCEPT=i3_delete mutate_with_ownership dev i3_delete "$TGT" hibernation_delete_wait rg-noetva-dev app noetva-dev-eus2-backend >/dev/null 2>&1; rc=$?
+R=PASS
+[ "$rc" = 2 ] && [ "$(own_field condition)" = OUTCOME_UNKNOWN ] && [ -n "$(state_field protectedPendingMutation)" ] || R=FAIL
+i3_protect_clear dev >/dev/null 2>&1 && R=FAIL
+result i3-unknown-outcome-keeps-both-intents "$R"
+
+# the alert intent carries its intended value; a different MUT_EXPECTED is refused
+world "$STOPPED"; seed HIBERNATE HIBERNATE_DELETING_APPLICATION_TIER
+ALERT=/subscriptions/00000000-0000-0000-0000-00000000c0de/resourceGroups/rg-noetva-dev/providers/Microsoft.Insights/metricAlerts/noetva-dev-eus2-alert-migration-job-failed
+R=PASS
+i3_protect_intent dev i3_alert_set "$ALERT" "" >/dev/null 2>&1 && R=FAIL
+i3_protect_intent dev i3_alert_set "$ALERT" false >/dev/null 2>&1 || R=FAIL
+MUT_EXPECTED=true mutate_with_ownership dev i3_alert_set "$ALERT" migration_alert_set_wait rg-noetva-dev true >/dev/null 2>&1 && R=FAIL
+[ "$(azcalls)" = 0 ] || R=FAIL
+result i3-alert-intended-value-bound "$R"
+
+# R-ISO-2 from live facts: PostgreSQL start refused while an app runs
+world '{"pg":{"noetva-dev-eus2-pg":"Stopped"},"apps":{"noetva-dev-eus2-frontend":{"runningStatus":"Running","image":"i","provisioningState":"Succeeded"},"noetva-dev-eus2-backend":{"runningStatus":"Stopped","image":"i","provisioningState":"Succeeded"}},"jobs":{},"activity":[],"delayed":[]}'
+seed RESUME RESUME_STARTING_DATABASE
+i3_protect_intent dev pg_start noetva-dev-eus2-pg >/dev/null 2>&1 && result r-iso-2-live-facts FAIL || result r-iso-2-live-facts PASS
+
+# G-3: the restricted evaluator through the real helper (equivalence and refusal)
+R=PASS
+[ "$(lc_json '{"a":{"b":[1,2]}}' "d['a']")" = '{"b": [1, 2]}' ] || R=FAIL
+[ "$(lc_json '{"held":true}' "d['held']")" = True ] || R=FAIL
+out=$(lc_json '{}' "__import__('os').system('touch $FAKE_TABLE_DIR/pwned')" 2>/dev/null) && R=FAIL
+[ -z "$out" ] && [ ! -e "$FAKE_TABLE_DIR/pwned" ] || R=FAIL
+lc_json '{}' "d.__class__" >/dev/null 2>&1 && R=FAIL
+result g3-evaluator-runtime-refusal-and-equivalence "$R"
+
+# E97-2 s.4.3: a Key Vault page with a value refuses; nothing of it reaches any output
+KV="https://management.azure.com/subscriptions/x/resourceGroups/rg-noetva-dev/providers/Microsoft.KeyVault/vaults/noetva-dev-eus2-kv/secrets?api-version=2023-07-01"
+world "$(jq -c --arg u "$KV" '.i3 = {deleted: [], inventory: {}, params: {}, pages: {($u): {value: [{id: "/x/secrets/s", properties: {attributes: {enabled: true, updated: 1}, value: "TOPSECRETVALUE"}}]}}}' <<<"$STOPPED")"
+out=$(_i3_arm_list kv-secrets "$KV" 2>&1); rc=$?
+[ "$rc" != 0 ] && ! grep -q TOPSECRETVALUE <<<"$out" && ! grep -rq TOPSECRETVALUE "$RUNNER_TEMP" && result e10-kv-value-present-refused-without-echo PASS || result e10-kv-value-present-refused-without-echo FAIL
+
+# complete pagination: every nextLink is followed; a broken page refuses
+P1="https://management.azure.com/p1"; P2="https://management.azure.com/p2"
+world "$(jq -c --arg a "$P1" --arg b "$P2" '.i3 = {deleted: [], inventory: {}, params: {}, pages: {($a): {value: [{id: "/b1"}], nextLink: $b}, ($b): {value: [{id: "/b2"}]}}}' <<<"$STOPPED")"
+R=PASS
+[ "$(_i3_arm_list budgets "$P1" | jq length)" = 2 ] || R=FAIL
+world "$(jq -c --arg a "$P1" '.i3 = {deleted: [], inventory: {}, params: {}, pages: {($a): {value: [{id: "/b1"}], nextLink: "https://management.azure.com/missing"}}}' <<<"$STOPPED")"
+_i3_arm_list budgets "$P1" >/dev/null 2>&1 && R=FAIL
+result e10-pagination-complete-or-refused "$R"
+
+# P-7 at RESUME_VERIFYING: Ready required; mismatch and unreadable refuse; PASS records
+R=PASS
+seed RESUME RESUME_VERIFYING
+world "$(jq -c '.pg["noetva-dev-eus2-pg"] = "Ready" | .i3 = {deleted: [], inventory: {}, pages: {}, params: {"require_secure_transport": "off", "azure.extensions": "pgcrypto"}}' <<<"$STOPPED")"
+i3_pg_config_verify dev rg-noetva-dev >/dev/null 2>&1 && R=FAIL
+[ -z "$(state_field pgConfigVerifiedOperationId)" ] || R=FAIL
+world "$(jq -c '.pg["noetva-dev-eus2-pg"] = "Ready" | .i3 = {deleted: [], inventory: {}, pages: {}, params: {"require_secure_transport": "on"}}' <<<"$STOPPED")"
+i3_pg_config_verify dev rg-noetva-dev >/dev/null 2>&1 && R=FAIL
+world "$(jq -c '.i3 = {deleted: [], inventory: {}, pages: {}, params: {"require_secure_transport": "on", "azure.extensions": "pgcrypto"}}' <<<"$STOPPED")"
+i3_pg_config_verify dev rg-noetva-dev >/dev/null 2>&1 && R=FAIL
+world "$(jq -c '.pg["noetva-dev-eus2-pg"] = "Ready" | .i3 = {deleted: [], inventory: {}, pages: {}, params: {"require_secure_transport": "ON", "azure.extensions": "PGCRYPTO"}}' <<<"$STOPPED")"
+i3_pg_config_verify dev rg-noetva-dev >/dev/null 2>&1 || R=FAIL
+[ "$(state_field pgConfigVerifiedOperationId)" = "$OP" ] || R=FAIL
+result p7-config-verified-only-when-ready-and-equal "$R"
+
+# P-7 precedes db-verify: without THIS Resume's record the verify_job_start intent is refused
+world "$STOPPED"; seed RESUME RESUME_VERIFYING
+i3_protect_intent dev verify_job_start noetva-dev-eus2-db-verify >/dev/null 2>&1 && result p7-gates-db-verify FAIL || result p7-gates-db-verify PASS
+
+# E-10 end to end: capture both parts, recompute equal, then a deleted secret is a mismatch
+world "$(jq -c --slurpfile inv "$FAKE_TABLE_DIR/../inventory-world.json" '.i3 = $inv[0]' <<<"$STOPPED")"
+seed HIBERNATE HIBERNATE_CAPTURING_MANIFEST
+R=PASS
+i3_inventory_observe_lifecycle dev rg-noetva-dev "$RUNNER_TEMP/inventory-lifecycle.json" >/dev/null 2>&1 || R=FAIL
+i3_inventory_observe_hibernation dev rg-noetva-dev "$RUNNER_TEMP/inventory-hibernation.json" >/dev/null 2>&1 || R=FAIL
+digests=$(lc_cli inventory-digests --environment dev --lifecycle-file "$RUNNER_TEMP/inventory-lifecycle.json" --hibernation-file "$RUNNER_TEMP/inventory-hibernation.json") || R=FAIL
+[ "$(jq -r .rowCount <<<"$digests")" -gt 20 ] 2>/dev/null || R=FAIL
+python3 -I "%(mkmanifest)s" "%(lifecycle)s" "$RUNNER_TEMP/inventory-lifecycle.json" "$RUNNER_TEMP/inventory-hibernation.json" > "$RUNNER_TEMP/m.json" || R=FAIL
+echo '{}' > "$RUNNER_TEMP/acr-locks.json"
+i3_inventory_recompute dev "$RUNNER_TEMP/m.json" >/dev/null 2>&1 || R=FAIL
+jq -c '(.i3.pages | keys[] | select(contains("/secrets?"))) as $u | .i3.pages[$u].value |= .[1:]' "$FAKE_TABLE_DIR/world.json" > "$FAKE_TABLE_DIR/w2" && mv "$FAKE_TABLE_DIR/w2" "$FAKE_TABLE_DIR/world.json"
+i3_inventory_observe_lifecycle dev rg-noetva-dev "$RUNNER_TEMP/inventory-lifecycle.json" >/dev/null 2>&1 || R=FAIL
+i3_inventory_recompute dev "$RUNNER_TEMP/m.json" >/dev/null 2>&1 && R=FAIL
+grep -q "^rest --method get" "$FAKE_TABLE_DIR/calls.log" || R=FAIL
+grep -qE "^(keyvault|rest --method (post|put|patch|delete))" "$FAKE_TABLE_DIR/calls.log" && R=FAIL
+result e10-capture-recompute-and-mismatch-refusal "$R"
+[ "$SEED_BROKEN" = 0 ] && result shim-seeds-took-effect PASS || result shim-seeds-took-effect FAIL
+'''
+
+I3_MKMANIFEST = r'''
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import manifest as mf
+d = mf.inventory_digests("dev", json.load(open(sys.argv[2])), json.load(open(sys.argv[3])))
+print(json.dumps({"persistentInventory": d, "acrLocks": []}))
+'''
+
+
+def _inventory_world() -> dict:
+    """The fake ARM world for the E-10 shim scenario (built from the V0 fixtures)."""
+    import importlib
+    import sys as _sys
+    _sys.path.insert(0, str(LIFECYCLE))
+    try:
+        tm = importlib.import_module("test_manifest")
+        lc, hb = tm.inventory_parts("dev")
+    finally:
+        _sys.path.remove(str(LIFECYCLE))
+    kv = lc["secrets"][0]["id"].rsplit("/secrets/", 1)[0]
+    rg = lc["resourceGroup"]["id"]
+    pages = {f"https://management.azure.com{kv}/secrets?api-version=2023-07-01":
+             {"value": [{"id": s["id"], "properties": {"attributes": {"enabled": s["enabled"], "updated": s["updated"]}}} for s in lc["secrets"]]},
+             f"https://management.azure.com{rg}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01":
+             {"value": [{"id": a["id"], "properties": {k: a[k] for k in ("principalId", "roleDefinitionId", "scope")}} for a in lc["roleAssignments"]]},
+             f"https://management.azure.com{rg}/providers/Microsoft.Consumption/budgets?api-version=2023-11-01": {"value": lc["budgets"]}}
+    return {"deleted": [], "params": {}, "pages": pages,
+            "inventory": {"group": lc["resourceGroup"], "listing": lc["listing"], "policy": lc["policyAssignment"], "link": lc["dnsLink"],
+                          "subnets": {"snet-postgres": lc["subnetPostgres"], "snet-container-apps": hb["subnetContainerApps"]},
+                          "identities": lc["identities"], "diagnostics": hb["diagnosticSettings"]}}
+
+
+def check_i3_shim():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        for name, body in (("az", _i3_fake_az()), ("gh", FAKE_GH)):
+            tool = bindir / name
+            tool.write_text(body)
+            tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
+        tables = tmp_path / "tables"
+        tables.mkdir()
+        (tmp_path / "mkrow.py").write_text(I3_MKROW)
+        (tmp_path / "mkmanifest.py").write_text(I3_MKMANIFEST)
+        (tmp_path / "inventory-world.json").write_text(json.dumps(_inventory_world()))
+        env = dict(os.environ)
+        env.update({"PATH": f"{bindir}:{env['PATH']}", "FAKE_TABLE_DIR": str(tables), "NOETVA_LIFECYCLE_STORAGE_ACCOUNT": "fakeaccount",
+                    "FAKE_ALLOWED_TABLES": "noetvalifecycledev,noetvaownershipdev", "FAKE_EXISTING_TABLES": "noetvalifecycledev,noetvaownershipdev",
+                    "PYTHONDONTWRITEBYTECODE": "1", "GITHUB_RUN_ID": "i3-shim"})
+        env.pop("GITHUB_ENV", None)
+        env.pop("GITHUB_ACTIONS", None)
+        script = I3_SHIM % {"ops": str(OPS), "mkrow": str(tmp_path / "mkrow.py"), "mkmanifest": str(tmp_path / "mkmanifest.py"),
+                            "lifecycle": str(LIFECYCLE)}
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=900)
+        found = re.findall(r"^RESULT (\S+) (PASS|FAIL)$", proc.stdout, re.MULTILINE)
+        if not found:
+            check("[SHIM] I3-suite-ran", False, (proc.stdout + proc.stderr)[-800:])
+        for name, verdict in found:
+            check(f"[SHIM] I3-{name}", verdict == "PASS", verdict)
+        expected = len(set(re.findall(r"result ([a-z0-9-]+) ", I3_SHIM)))
+        check("[SHIM] I3-all-scenarios-reported", len(found) == expected, f"{len(found)}/{expected} scenarios reported")
+
+
+# ---- CDD-097 s.13 mutation gate: every new guard has a mutant the V0 suite detects ----------
+# (file, exact source, disabled replacement, label). Run on a disposable copy of the
+# lifecycle package; the V0 suite (pytest) must FAIL for every mutant. LOCAL only.
+I3_GUARD_MUTANTS = [
+    ("lifecycle_controller.py", 'facts.get("postgresState") != "Stopped"', "False", "r-iso-1-database-stopped"),
+    ("lifecycle_controller.py", 'facts.get(f"{app}RunningStatus") != "Stopped"', "False", "r-iso-2-apps-stopped"),
+    ("lifecycle_controller.py", 'mutation_kind == "app_start" and (not operation_id or row.data_verified_operation_id != operation_id)',
+     "False", "r-iso-3-verified-before-apps"),
+    ("lifecycle_controller.py", 'mutation_kind == "verify_job_start" and (not operation_id or row.pg_config_verified_operation_id != operation_id)',
+     "False", "p7-before-db-verify"),
+    ("lifecycle_controller.py", "if row.data_verified_operation_id is not None:", "if False:", "e11-data-verified-null"),
+    ("lifecycle_controller.py", "now < row.fundraising_window_until", "False", "h13-fundraising-window"),
+    ("lifecycle_controller.py", 'if bootstrap_job != "absent":', "if False:", "bootstrap-job-present"),
+    ("lifecycle_controller.py", "return now >= detach_verified_at + max(timedelta(seconds=observed_ttl_seconds), DNS_MIN_TTL) + DNS_DRAIN_MARGIN",
+     "return True", "dns-1-drain"),
+    ("lifecycle_controller.py", "if current >= GENERATION_MAX:", "if False:", "generation-exhaustion"),
+    ("lifecycle_cli.py", "if not row.protected_fence_token or str(token) != row.protected_fence_token:", "if False:", "protected-fence"),
+    ("lifecycle_cli.py", 'raise TransitionRefused("I3 guard: the protected intent does not match this mutation, target, step or generation")',
+     "pass", "guard-intent-match"),
+    ("lifecycle_cli.py", 'raise TransitionRefused("I3 guard: the intended value differs from the protected intent")', "pass", "guard-alert-value"),
+    ("lifecycle_cli.py", 'if a.confirm != f"HIBERNATE-{row.environment}-g{row.hibernation_generation}":', "if False:", "e13-confirm"),
+    ("lifecycle_cli.py", "if attempts.get(app, 0) >= 2:", "if False:", "two-certificate-attempts"),
+    ("lifecycle_cli.py", 'raise TransitionRefused("capture-once: a different manifest is already recorded for this generation")', "pass",
+     "capture-once"),
+    ("lifecycle_cli.py", "if not bound(a.environment) or bound(other):", "if False:", "o5-probe-deployment-binding"),
+    ("lifecycle_cli.py", "if func.id not in _EXPR_BUILTINS or func.id in names:", "if False:", "g3-evaluator-call-allowlist"),
+    ("lifecycle_cli.py", 'if node.id.startswith("_") or node.id not in names:', "if False:", "g3-evaluator-name-allowlist"),
+    ("manifest.py", 'if "value" in props:', "if False:", "e10-kv-value-present"),
+    ("manifest.py", "if unclassified:", "if False:", "e10-unclassified"),
+    ("manifest.py", "if missing:\n        _refuse(\"E10-MISSING\"", "if False:\n        _refuse(\"E10-MISSING\"", "e10-missing"),
+    ("manifest.py", 'if fresh["sha256"] == captured["sha256"]:', "if True:", "e10-recompute"),
+    ("manifest.py", "elif got.strip().lower() != want:", "elif False:", "p7-config-value"),
+    ("manifest.py", "if _ephemeral_scope(prefix, environment, scope):", "if False:", "e10-ephemeral-assignments-excluded"),
+    ("hibernation_targets.py", "if is_excluded(env, rtype, name):", "if False:", "bootstrap-never-target"),
+    ("hibernation_targets.py", 'reasons.append("SUBSCRIPTION_HASH_UNSET: the committed subscription hash is not set (fail-closed)")\n    if not isinstance(live, dict) or not live.get("id"):\n        return reasons + ["the live resource could not be read"]',
+     'if not isinstance(live, dict) or not live.get("id"):\n        return reasons + ["the live resource could not be read"]', "subscription-hash-unset"),
+    ("ownership.py", "if row.operation_deadline_at is None or now <= row.operation_deadline_at:", "if False:", "i3-deadline-protection"),
+]
+
+
+def check_i3_guard_mutation_run():
+    import shutil as _shutil
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, old, new, label in I3_GUARD_MUTANTS:
+            work = Path(tmp) / label
+            _shutil.copytree(LIFECYCLE, work, ignore=_shutil.ignore_patterns("__pycache__"))
+            src = read(work / name)
+            if src.count(old) != 1:
+                check(f"[LOCAL] I3-guard-mutant-{label}", False, f"stale anchor ({src.count(old)} matches)")
+                continue
+            (work / name).write_text(src.replace(old, new))
+            env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+            proc = subprocess.run([os.sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", str(work)],
+                                  capture_output=True, text=True, cwd=work, env=env, timeout=600)
+            check(f"[LOCAL] I3-guard-mutant-{label}", proc.returncode != 0,
+                  "detected by V0" if proc.returncode != 0 else "NOT detected: the V0 suite still passes")
+
+
+ALL_I3 = [check_i3_static_controls, check_i3_adversarial_mutants, check_i3_shim, check_i3_guard_mutation_run]
+ALL.extend(ALL_I3)
 
 
 def main() -> int:

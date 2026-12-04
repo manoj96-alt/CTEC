@@ -100,9 +100,14 @@ They exist only while the job exists. That is why §6 step R8 deletes the job af
 
 - **Network.** PostgreSQL is private (`publicNetworkAccess: Disabled`). It resolves only through the private DNS zone `noetva-<env>-eus2.postgres.database.azure.com` linked to `noetva-<env>-eus2-vnet`. The job reaches it only because it runs inside the managed environment `noetva-<env>-eus2-cae` (subnet `snet-container-apps`).
 - **TLS.** `PGSSLMODE=require`. Host: `noetva-<env>-eus2-pg.postgres.database.azure.com`. Database: `ctec`.
-- **Managed environment must exist.** If the environment is HIBERNATED (AZCO-I3), the managed environment must first be recreated under a governed Resume. See U-6.
-- **Server must be Ready.** Start it under lifecycle ownership, and stop it again afterwards (H-2).
-- **Quiescence.** No execution of `migrate`, `golden-restore` or `db-verify` may be running. No deploy may be running. The operator holds lifecycle ownership for the whole procedure (CDD-095 §12; the ownership row records the operation).
+- **Recovery window (CDD-097 §9.3; replaces the earlier "operator holds lifecycle ownership").** Role/grant recovery (and credential rotation) runs **only** while the environment is in `START_AWAITING_AUTH_ATTESTATION` or `RESUME_AWAITING_AUTH_ATTESTATION`. In that window:
+  - the START/RESUME ownership is held and deadline-protected, so no governed actor can mutate until the deadline;
+  - PostgreSQL is Ready (the Start/Resume started it; nothing is started for the recovery);
+  - the managed environment exists (recreated by the governed Resume when the environment was HIBERNATED);
+  - data integrity was already verified (db-verify fingerprint equality for this operation);
+  - no execution of `migrate`, `golden-restore` or `db-verify` is non-terminal, and no deploy is running.
+- **Exits.** After recovery the operator performs the H-3 attestation (READY). If the deadline passes, containment records `FAILED_*`; a retry (Start, or Resume from `FAILED_RESUME`) re-enters the window.
+- **No circular dependency (resolves U-6).** Backend `/health` touches no database, db-verify uses the separate `noetva_verify` role and an unauthenticated OQI request is rejected (401) before any data access. A Resume therefore reaches the window without `noetva_app` or `noetva_migrate`; a Resume that fails before the window (environment, application tier, access restoration, DNS or certificates) never fails because of an application role, so the cause is fixed and the Resume retried.
 
 ## 6. Role and grant recovery procedure
 
@@ -251,18 +256,20 @@ Each checkpoint is recorded in the run's evidence. Single-operator self-approval
 
 ## 12. Unresolved prerequisites (block safe retirement of the existing bootstrap job)
 
-The existing `noetva-dev-eus2-db-bootstrap` and `noetva-demo-eus2-db-bootstrap` jobs **must stay** until every item below is closed or explicitly accepted by the owner.
+The existing `noetva-dev-eus2-db-bootstrap` and `noetva-demo-eus2-db-bootstrap` jobs **must stay** until every item below classified as mandatory is closed, and every deferral is recorded. Classification per CDD-097 §9.2 (no safety-critical prerequisite is deferred):
 
-| ID | Prerequisite | Status (2026-12-03) |
-|---|---|---|
-| U-1 | Human approval of this document (G-4) | **Open** |
-| U-2 | Preserve the bootstrap image: record the live `noetva/db-bootstrap` digest in protected storage (OS) and lock it in ACR. Otherwise the owner accepts a governed rebuild (R3). The recreation record and the recovery manifest exclude `db-bootstrap` (D-09), so nothing else retains it. | **Open.** Read-only observation: the live bootstrap digests are **unlocked** in both registries (`deleteEnabled`/`writeEnabled` = true). |
-| U-3 | Credential consistency (R2) for both environments, and confirmation that `postgres-admin-password` is valid for `noetva_pg_admin` | **Open.** Operator only; agents cannot read values. |
-| U-4 | Credential rotation recommended after P-1 runtime completion (CDD-096 §10.4, R-P1-7) | **Open.** Separate DB + SECRET authorization; uses this procedure. |
-| U-5 | Inline job secrets (H-11 remainder, CDD-096 D-5). This procedure bounds them to the DR window (R8); moving them to Key Vault references needs a redesign authorization. | **Open (accepted residual)** |
-| U-6 | Ordering while HIBERNATED: the job needs the managed environment, so DR in a hibernated environment needs a governed Resume first. The I3 design must state this ordering. | **Open (I3)** |
-| U-7 | Stand-alone deployment of `container-apps-job-db-bootstrap.bicep` (R4) | **RUNTIME-UNPROVEN** |
-| U-8 | Direct in-database validation of `noetva_app`/`noetva_migrate` privileges. Inside the private network, only db-verify (role `noetva_verify`) is a governed read-only executor; §8 verifies indirectly through READY. | **Open (accepted; indirect)** |
+| ID | Prerequisite | Class (CDD-097 §9.2) | Closure | Status (2026-12-04) |
+|---|---|---|---|---|
+| U-1 | Human approval of this document (G-4 CP-0) | **Mandatory before retirement** | Owner approval record | **Open** |
+| U-2 | Bootstrap digest recorded in protected storage (OS) and ACR-locked with read-back. A rebuild is not an acceptable substitute for retirement. | **Mandatory before retirement** | Operator evidence | **Open.** Read-only observation (2026-12-03): the live bootstrap digests are **unlocked** in both registries. |
+| U-3 | Credential consistency `MATCH` (R2) and a valid admin password | **Mandatory before runtime use** (any DR or rotation) **and before retirement** | Operator R2 output | **Open.** Operator only; agents cannot read values. |
+| U-4 | Credential rotation (app, migrate, admin) | **Mandatory before V4** (O-8) and before retirement | CDD-097 §9.4 (separately authorized) | **Open** |
+| U-5 | Inline job secrets (H-11 remainder, CDD-096 D-5) | **Deferred, with safety justification.** After P-1 no automated identity holds `listSecrets` or any action on the bootstrap job; U-4 invalidates every previously exposed value; retirement removes the secrets. | Recorded residual | **Deferred (accepted residual)** |
+| U-6 | DR ordering while HIBERNATED | **Resolved** by the recovery window (§5; CDD-097 §9.3) | AZCO-I3 source documentation (this section, the guide's Hibernate/Resume runbook) | **Resolved (I3 source)** |
+| U-7 | Stand-alone deployment of `container-apps-job-db-bootstrap.bicep` | **Mandatory before retirement** | Proven at runtime by the rotation run (CDD-097 §9.4 R-4: what-if plus update of the existing job) | **RUNTIME-UNPROVEN** |
+| U-8 | Role and grant validation | **Mandatory before retirement**, in two parts: (a) LOCAL: the CDD-097 §9.5 Docker exercise runs `002_validate_role_privileges.sql`; (b) RUNTIME: `noetva_app` through the H-3 attestation after rotation, `noetva_migrate` through the first governed deploy (CDD-096 P8 at V4) | Docker log; V4 evidence | **Open** ((a) has a local proof: G4P-SRC) |
+
+Hibernate refuses while the bootstrap job exists (`BOOTSTRAP_JOB_PRESENT`, CDD-097 §8 E-1, §9.1): retirement (CDD-097 §9.6, a separately authorized operator action) precedes each environment's first Hibernate, Dev before Demo, and retains the job's own identity.
 
 ## 13. Evidence labels
 

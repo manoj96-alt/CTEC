@@ -82,6 +82,9 @@ param customDomains array = []
 @description('CDD-095 D-01 / AZCO-I2: workload profile this app runs on. Must name a profile declared on the Container Apps Environment (live parity: Consumption).')
 param workloadProfileName string = 'Consumption'
 
+@description('CDD-097 s.6 (AM-R1): deterministic Resume revision suffix azco-<generation>. Empty (default) = platform-generated suffix; main.bicep never passes it.')
+param revisionSuffix string = ''
+
 var keyVaultSecrets = [for ref in keyVaultSecretRefs: {
   name: ref.name
   keyVaultUrl: ref.keyVaultUrl
@@ -138,6 +141,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
       }
     }
     template: {
+      revisionSuffix: empty(revisionSuffix) ? null : revisionSuffix
       containers: [
         {
           name: name

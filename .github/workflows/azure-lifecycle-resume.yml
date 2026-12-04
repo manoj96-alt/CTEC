@@ -1,0 +1,749 @@
+name: Resume Noetva Environment
+
+# CDD-095 s.11/s.14/s.15 as amended by CDD-097 and erratum E97-1 (AZCO-I3).
+# HIBERNATED -> ... -> RESUME_AWAITING_AUTH_ATTESTATION; READY is declared only by
+# azure-lifecycle-attest.yml after the operator's authenticated-browser attestation.
+# Resume is OPERATOR-GATED, never unattended: access restoration (CDD-097 s.10.2),
+# DNS attach and the attestation are human checkpoints; ownership stays HELD across
+# them and the 24 h deadline stays enforceable (s.10.1).
+#
+# Application isolation (E97-1 s.9.1): every deployment, hostname and certificate step
+# requires PostgreSQL observed Stopped; apps are stopped before the late PostgreSQL
+# start and restart only after THIS Resume's db-verify equalled the trusted
+# fingerprint. The manifest is read back and attestation-verified before anything is
+# recreated. Every mutation is a guarded unit (E97-1 s.5, C-4). Never: bootstrap,
+# migrate or golden-restore execution; role assignments (the operator re-applies them
+# at the access checkpoint); Cloudflare access. RUNTIME-UNPROVEN until I3-RT V5/V6.
+#
+# actions: begin              acquire, verify manifest + attestation, recreate the tier, stop at access restoration
+#          continue-access    machine-verify the exact role assignments + probe -> AWAITING_DNS_ATTACH
+#          bind               after the DNS gate: hostnames, certificates, binding, database, db-verify, apps
+#          abort              FAILED_RESUME + containment (apps and PostgreSQL stopped; environment retained)
+#          reconcile-mutation establish an interrupted mutation's outcome (never re-issued)
+run-name: "azure-lifecycle-resume ${{ inputs.environment }} ${{ inputs.correlation_id || 'manual' }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Environment"
+        required: true
+        type: choice
+        options: [dev, demo]
+      action:
+        description: "Resume action"
+        required: true
+        type: choice
+        options: [begin, continue-access, bind, abort, reconcile-mutation]
+      operation_id:
+        description: "operationId of the Resume operation (all actions except begin)"
+        required: false
+        type: string
+        default: ""
+      confirm:
+        description: "continue-access: CONTINUE-RESUME-<env>-g<generation>; abort: ABORT-RESUME-<env>-g<generation>; reconcile: RECONCILE-<env>"
+        required: false
+        type: string
+        default: ""
+      probe_run_id:
+        description: "continue-access: run ID of the CDD-096 permission probe executed after the access restoration"
+        required: false
+        type: string
+        default: ""
+      retry_certificate:
+        description: "bind: frontend|backend to delete a FAILED certificate before its second (last) attempt"
+        required: false
+        type: choice
+        options: ["", frontend, backend]
+        default: ""
+      correlation_id:
+        description: "Optional UUIDv4 correlation ID (operator CLI)"
+        required: false
+        type: string
+        default: ""
+
+concurrency:
+  group: lifecycle-${{ inputs.environment }}
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+  actions: read       # probe-run identity, takeover evidence
+  attestations: read  # CDD-097 s.12.2: gh attestation verify at begin and every continuation (E97-2 O-2)
+  deployments: read   # E97-2 O-5: probe-run environment binding through the deployments API
+
+env:
+  NOETVA_LIFECYCLE_ACTOR: ${{ github.actor }}
+
+jobs:
+
+  begin:
+    if: inputs.action == 'begin'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      OP_INPUT: ${{ inputs.operation_id }}
+      CONFIRM: ${{ inputs.confirm }}
+      CORRELATION_ID: ${{ inputs.correlation_id }}
+      PROBE_RUN_ID: ${{ inputs.probe_run_id }}
+      RETRY_CERTIFICATE: ${{ inputs.retry_certificate }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
+      NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
+      NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID: ${{ secrets.NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID }}
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      operation: ${{ steps.entry.outputs.operation }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate inputs (before any login)
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          lifecycle_require_env "$ENV_NAME"
+          i3_validate_correlation "$CORRELATION_ID"
+
+      - name: Azure login (LIFECYCLE)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Acquire RESUME ownership; read back + verify the manifest and its attestation; observe the E-10 inventory (LIFECYCLE part)
+        id: entry
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          lifecycle_mask_identifiers
+          i3_acquire "$ENV_NAME" RESUME
+          echo "operation=$NOETVA_OPERATION_ID" >> "$GITHUB_OUTPUT"
+          lifecycle_transition "$ENV_NAME" RESUME_REQUESTED
+          i3_manifest_fetch "$ENV_NAME" "$RUNNER_TEMP/manifest.json"
+          i3_attestation_verify "$ENV_NAME" "$RUNNER_TEMP/manifest.json"
+          i3_record "$ENV_NAME" resumeAttestationVerified "$(jq -cn --arg s "$(sha256sum "$RUNNER_TEMP/manifest.json" | cut -d' ' -f1)" '{sha256: $s}')"
+          i3_inventory_observe_lifecycle "$ENV_NAME" "$RG" "$RUNNER_TEMP/inventory-lifecycle.json"
+
+      - name: Azure login (HIBERNATION)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_HIBERNATION_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Observe the E-10 inventory (HIBERNATION part) and the lock state of every manifest digest (read-only)
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_inventory_observe_hibernation "$ENV_NAME" "$RG" "$RUNNER_TEMP/inventory-hibernation.json"
+          i3_acr_locks_observe "$ENV_NAME" "$RUNNER_TEMP/manifest.json" "$RUNNER_TEMP/acr-locks.json"
+
+      - name: Azure login (LIFECYCLE)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: E-10 recompute equals the captured digests and every digest is locked (else STOP, nothing deployed); -> RESUME_RECREATING_ENVIRONMENT
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_inventory_recompute "$ENV_NAME" "$RUNNER_TEMP/manifest.json"
+          lifecycle_transition "$ENV_NAME" RESUME_RECREATING_ENVIRONMENT
+
+  deploy:
+    needs: begin
+    if: inputs.action == 'begin'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        unit: ${{ fromJSON('[{"kind":"i3_deploy","state":"RESUME_RECREATING_ENVIRONMENT","slot":"None","login":"HIBERNATION"}]') }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      OP_INPUT: ${{ inputs.operation_id }}
+      CONFIRM: ${{ inputs.confirm }}
+      CORRELATION_ID: ${{ inputs.correlation_id }}
+      PROBE_RUN_ID: ${{ inputs.probe_run_id }}
+      RETRY_CERTIFICATE: ${{ inputs.retry_certificate }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
+      NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
+      NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID: ${{ secrets.NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID }}
+      GH_TOKEN: ${{ github.token }}
+      UNIT_KIND: ${{ matrix.unit.kind }}
+      UNIT_STATE: ${{ matrix.unit.state }}
+      UNIT_SLOT: ${{ matrix.unit.slot }}
+      UNIT_LOGIN: ${{ matrix.unit.login }}
+      OP: ${{ needs.begin.outputs.operation }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login (LIFECYCLE)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Unit 1/3 -- continue, advance one validated state if needed, write the protected intent
+        id: s1
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_continue "$ENV_NAME" "$OP" RESUME
+          # A refused unit fails the step (never a silent skip): the assignment carries errexit.
+          result=$(i3_unit_prepare "$ENV_NAME" resume "$UNIT_KIND" "$UNIT_STATE" "$UNIT_SLOT")
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+
+      - name: Azure login (HIBERNATION)
+        if: steps.s1.outputs.result == 'READY' && matrix.unit.login == 'HIBERNATION'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_HIBERNATION_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Unit 2/3 (HIBERNATION) -- the guarded mutation
+        if: steps.s1.outputs.result == 'READY' && matrix.unit.login == 'HIBERNATION'
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_unit_load
+          case "$UNIT_KIND" in
+            i3_deploy)
+              app_tier_whatif "$RG" "$PARAMS" > "$RUNNER_TEMP/whatif.json"
+              lc_cli whatif-check --environment "$ENV_NAME" --whatif-file "$RUNNER_TEMP/whatif.json" >/dev/null
+              i3_revision_precheck "$ENV_NAME" "$RG" "$MANIFEST" "$STAGE"
+              mutate_with_ownership "$ENV_NAME" i3_deploy "$TARGET" app_tier_deploy_wait "$RG" "$DEPLOYMENT" "$PARAMS" "$MANIFEST" "$STAGE" ;;
+            i3_hostname_add)
+              mutate_with_ownership "$ENV_NAME" i3_hostname_add "$TARGET" hostname_add_wait "$RG" "$APP" "$HOST" ;;
+            i3_cert_delete)
+              if i3_guard_live_certificate "$ENV_NAME" "$RG" "$CAE" "$CERT"; then
+                mutate_with_ownership "$ENV_NAME" i3_cert_delete "$TARGET" managed_certificate_delete_wait "$RG" "$CAE" "$CERT"
+              fi ;;
+            i3_cert_create)
+              if i3_certificate_ready "$RG" "$CAE" "$CERT" "$HOST"; then echo "::notice::certificate for $HOST already issued"
+              else mutate_with_ownership "$ENV_NAME" i3_cert_create "$TARGET" managed_certificate_create_wait "$RG" "$CAE" "$HOST" "$CERT"; fi ;;
+            i3_alert_set)
+              MUT_EXPECTED="$ENABLED" mutate_with_ownership "$ENV_NAME" i3_alert_set "$TARGET" migration_alert_set_wait "$RG" "$ENABLED" ;;
+            *) echo "::error::$UNIT_KIND is not a HIBERNATION unit"; exit 1 ;;
+          esac
+
+      - name: Unit 2/3 (LIFECYCLE) -- the guarded mutation
+        if: steps.s1.outputs.result == 'READY' && matrix.unit.login == 'LIFECYCLE'
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_unit_load
+          case "$UNIT_KIND" in
+            app_stop) mutate_with_ownership "$ENV_NAME" app_stop "$TARGET" containerapp_stop_wait "$RG" "$APP" ;;
+            pg_start) mutate_with_ownership "$ENV_NAME" pg_start "$TARGET" postgres_start_wait "$RG" "$SERVER" ;;
+            app_start) mutate_with_ownership "$ENV_NAME" app_start "$TARGET" containerapp_start_wait "$RG" "$APP" ;;
+            *) echo "::error::$UNIT_KIND is not a LIFECYCLE unit"; exit 1 ;;
+          esac
+
+      - name: Azure login (LIFECYCLE)
+        if: always() && steps.s1.outputs.result == 'READY'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Unit 3/3 -- clear the protected intent (only after a recorded outcome); persist verification
+        if: always() && steps.s1.outputs.result == 'READY'
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_protect_clear "$ENV_NAME"
+          if [ "$UNIT_KIND" = verify_job_start ]; then
+            # E97-1 s.9.2: the ONE integrity writer; a mismatch records FAILED_RESUME and keeps the trusted fingerprint.
+            lifecycle_record_start_verification "$ENV_NAME" "$(cat "$RUNNER_TEMP/verify-evidence.json")"
+            i3_record "$ENV_NAME" verifyExecution "$(jq -c '{executionName: .executionName}' "$RUNNER_TEMP/verify-evidence.json")"
+          fi
+
+  recreated:
+    needs: [begin, deploy]
+    if: inputs.action == 'begin'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      OP_INPUT: ${{ inputs.operation_id }}
+      CONFIRM: ${{ inputs.confirm }}
+      CORRELATION_ID: ${{ inputs.correlation_id }}
+      PROBE_RUN_ID: ${{ inputs.probe_run_id }}
+      RETRY_CERTIFICATE: ${{ inputs.retry_certificate }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
+      NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
+      NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID: ${{ secrets.NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID }}
+      GH_TOKEN: ${{ github.token }}
+      OP: ${{ needs.begin.outputs.operation }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login (LIFECYCLE)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Reconcile every workload and the verification ID; -> RESUME_AWAITING_ACCESS_RESTORATION (operator checkpoint)
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_continue "$ENV_NAME" "$OP" RESUME
+          lifecycle_transition "$ENV_NAME" RESUME_RECREATING_APPLICATION_TIER
+          i3_manifest_fetch "$ENV_NAME" "$RUNNER_TEMP/manifest.json"
+          i3_verify_recreated "$ENV_NAME" "$RG" "$RUNNER_TEMP/manifest.json"
+          i3_record "$ENV_NAME" appTierRecreated
+          lifecycle_transition "$ENV_NAME" RESUME_AWAITING_ACCESS_RESTORATION
+          g=$(i3_operation_generation "$ENV_NAME")
+          echo "::notice::OPERATOR CHECKPOINT (CDD-097 s.10.2): (1) deploy db-verify-deploy.bicep with NOETVA_VERIFY_IMAGE (what-if: only the job + its executor assignment); (2) re-apply cicd-authorization-main.bicep for $ENV_NAME only (what-if: only the ephemeral-scope creates); (3) run the CDD-096 probe for $ENV_NAME; then run this workflow action=continue-access operation_id=$OP confirm=CONTINUE-RESUME-$ENV_NAME-g$g probe_run_id=<probe run>. Ownership stays held; deadline 24 h."
+
+  continue-access:
+    if: inputs.action == 'continue-access'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      OP_INPUT: ${{ inputs.operation_id }}
+      CONFIRM: ${{ inputs.confirm }}
+      CORRELATION_ID: ${{ inputs.correlation_id }}
+      PROBE_RUN_ID: ${{ inputs.probe_run_id }}
+      RETRY_CERTIFICATE: ${{ inputs.retry_certificate }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
+      NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
+      NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID: ${{ secrets.NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate inputs (before any login)
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          lifecycle_require_env "$ENV_NAME"
+          i3_validate_correlation "$CORRELATION_ID"
+
+      - name: Azure login (LIFECYCLE)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Machine-verify the exact assignment set at every ephemeral scope and the probe run (operator attestation is not evidence)
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_continue "$ENV_NAME" "$OP_INPUT" RESUME
+          [ "$(lifecycle_state_of "$ENV_NAME")" = RESUME_AWAITING_ACCESS_RESTORATION ] || { echo "::error::not at the access-restoration checkpoint"; exit 1; }
+          [ "$CONFIRM" = "CONTINUE-RESUME-$ENV_NAME-g$(i3_operation_generation "$ENV_NAME")" ] || { echo "::error::confirm must be CONTINUE-RESUME-<env>-g<generation>"; exit 1; }
+          i3_manifest_fetch "$ENV_NAME" "$RUNNER_TEMP/manifest.json"
+          i3_attestation_verify "$ENV_NAME" "$RUNNER_TEMP/manifest.json"
+          i3_access_observe "$ENV_NAME" "$RG" "$RUNNER_TEMP/assignments.json"
+          lc_cli access-restoration-check --manifest-file "$RUNNER_TEMP/manifest.json" --observed-file "$RUNNER_TEMP/assignments.json" > "$RUNNER_TEMP/access.json"
+          i3_probe_check "$ENV_NAME" "$PROBE_RUN_ID" "$(lc_json "$(lifecycle_row_read "$ENV_NAME" state)" "d['appTierRecreatedAt']")"
+
+      - name: Azure login (VERIFY_EXEC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_VERIFY_EXEC_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: The verify executor can read the redeployed db-verify job
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_verify_exec_can_read "$ENV_NAME" "$RG"
+
+      - name: Azure login (LIFECYCLE)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Record the protected access-restoration evidence; -> RESUME_AWAITING_DNS_ATTACH (operator checkpoint)
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_record "$ENV_NAME" accessRestoration "$(jq -c --arg r "$PROBE_RUN_ID" '{verdict, evidenceSha256, probeRunId: $r}' "$RUNNER_TEMP/access.json")"
+          lifecycle_transition "$ENV_NAME" RESUME_AWAITING_DNS_ATTACH
+          i3_print_cname_targets "$ENV_NAME" "$RG"
+          echo "::notice::OPERATOR CHECKPOINT: create exactly these CNAMEs (DNS-only), then run 'DNS Gate Noetva Environment' mode=attach operation_id=$OP_INPUT."
+
+  plan-bind:
+    if: inputs.action == 'bind'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      OP_INPUT: ${{ inputs.operation_id }}
+      CONFIRM: ${{ inputs.confirm }}
+      CORRELATION_ID: ${{ inputs.correlation_id }}
+      PROBE_RUN_ID: ${{ inputs.probe_run_id }}
+      RETRY_CERTIFICATE: ${{ inputs.retry_certificate }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
+      NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
+      NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID: ${{ secrets.NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID }}
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      units: ${{ steps.plan.outputs.units }}
+      operation: ${{ steps.plan.outputs.operation }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate inputs (before any login)
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          lifecycle_require_env "$ENV_NAME"
+          i3_validate_correlation "$CORRELATION_ID"
+
+      - name: Azure login (LIFECYCLE)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Re-verify the manifest and its attestation; plan the binding, database and verification units
+        id: plan
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_continue "$ENV_NAME" "$OP_INPUT" RESUME
+          i3_manifest_fetch "$ENV_NAME" "$RUNNER_TEMP/manifest.json"
+          i3_attestation_verify "$ENV_NAME" "$RUNNER_TEMP/manifest.json"
+          units=$(i3_plan_units "$ENV_NAME" bind "$(lifecycle_state_of "$ENV_NAME")" "$RETRY_CERTIFICATE")
+          echo "units=$units" >> "$GITHUB_OUTPUT"
+          echo "operation=$OP_INPUT" >> "$GITHUB_OUTPUT"
+
+  bind:
+    needs: plan-bind
+    if: inputs.action == 'bind'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    strategy:
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        unit: ${{ fromJSON(needs.plan-bind.outputs.units) }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      OP_INPUT: ${{ inputs.operation_id }}
+      CONFIRM: ${{ inputs.confirm }}
+      CORRELATION_ID: ${{ inputs.correlation_id }}
+      PROBE_RUN_ID: ${{ inputs.probe_run_id }}
+      RETRY_CERTIFICATE: ${{ inputs.retry_certificate }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
+      NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
+      NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID: ${{ secrets.NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID }}
+      GH_TOKEN: ${{ github.token }}
+      UNIT_KIND: ${{ matrix.unit.kind }}
+      UNIT_STATE: ${{ matrix.unit.state }}
+      UNIT_SLOT: ${{ matrix.unit.slot }}
+      UNIT_LOGIN: ${{ matrix.unit.login }}
+      OP: ${{ needs.plan-bind.outputs.operation }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login (LIFECYCLE)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Unit 1/3 -- continue, advance one validated state if needed, write the protected intent
+        id: s1
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_continue "$ENV_NAME" "$OP" RESUME
+          # A refused unit fails the step (never a silent skip): the assignment carries errexit.
+          result=$(i3_unit_prepare "$ENV_NAME" resume "$UNIT_KIND" "$UNIT_STATE" "$UNIT_SLOT")
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+
+      - name: Azure login (HIBERNATION)
+        if: steps.s1.outputs.result == 'READY' && matrix.unit.login == 'HIBERNATION'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_HIBERNATION_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Unit 2/3 (HIBERNATION) -- the guarded mutation
+        if: steps.s1.outputs.result == 'READY' && matrix.unit.login == 'HIBERNATION'
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_unit_load
+          case "$UNIT_KIND" in
+            i3_deploy)
+              app_tier_whatif "$RG" "$PARAMS" > "$RUNNER_TEMP/whatif.json"
+              lc_cli whatif-check --environment "$ENV_NAME" --whatif-file "$RUNNER_TEMP/whatif.json" >/dev/null
+              i3_revision_precheck "$ENV_NAME" "$RG" "$MANIFEST" "$STAGE"
+              mutate_with_ownership "$ENV_NAME" i3_deploy "$TARGET" app_tier_deploy_wait "$RG" "$DEPLOYMENT" "$PARAMS" "$MANIFEST" "$STAGE" ;;
+            i3_hostname_add)
+              mutate_with_ownership "$ENV_NAME" i3_hostname_add "$TARGET" hostname_add_wait "$RG" "$APP" "$HOST" ;;
+            i3_cert_delete)
+              if i3_guard_live_certificate "$ENV_NAME" "$RG" "$CAE" "$CERT"; then
+                mutate_with_ownership "$ENV_NAME" i3_cert_delete "$TARGET" managed_certificate_delete_wait "$RG" "$CAE" "$CERT"
+              fi ;;
+            i3_cert_create)
+              if i3_certificate_ready "$RG" "$CAE" "$CERT" "$HOST"; then echo "::notice::certificate for $HOST already issued"
+              else mutate_with_ownership "$ENV_NAME" i3_cert_create "$TARGET" managed_certificate_create_wait "$RG" "$CAE" "$HOST" "$CERT"; fi ;;
+            i3_alert_set)
+              MUT_EXPECTED="$ENABLED" mutate_with_ownership "$ENV_NAME" i3_alert_set "$TARGET" migration_alert_set_wait "$RG" "$ENABLED" ;;
+            *) echo "::error::$UNIT_KIND is not a HIBERNATION unit"; exit 1 ;;
+          esac
+
+      - name: Unit 2/3 (LIFECYCLE) -- the guarded mutation
+        if: steps.s1.outputs.result == 'READY' && matrix.unit.login == 'LIFECYCLE'
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_unit_load
+          case "$UNIT_KIND" in
+            app_stop) mutate_with_ownership "$ENV_NAME" app_stop "$TARGET" containerapp_stop_wait "$RG" "$APP" ;;
+            pg_start) mutate_with_ownership "$ENV_NAME" pg_start "$TARGET" postgres_start_wait "$RG" "$SERVER" ;;
+            app_start) mutate_with_ownership "$ENV_NAME" app_start "$TARGET" containerapp_start_wait "$RG" "$APP" ;;
+            *) echo "::error::$UNIT_KIND is not a LIFECYCLE unit"; exit 1 ;;
+          esac
+
+      - name: Azure login (VERIFY_EXEC)
+        if: steps.s1.outputs.result == 'READY' && matrix.unit.login == 'VERIFY_EXEC'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_VERIFY_EXEC_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Unit 2/3 (VERIFY_EXEC) -- db-verify under the guard (evidence only)
+        if: steps.s1.outputs.result == 'READY' && matrix.unit.login == 'VERIFY_EXEC'
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          verify_job_run "$ENV_NAME" "$RG" > "$RUNNER_TEMP/verify-evidence.json"
+
+      - name: Azure login (LIFECYCLE)
+        if: always() && steps.s1.outputs.result == 'READY'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Unit 3/3 -- clear the protected intent (only after a recorded outcome); persist verification
+        if: always() && steps.s1.outputs.result == 'READY'
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_protect_clear "$ENV_NAME"
+          if [ "$UNIT_KIND" = verify_job_start ]; then
+            # E97-1 s.9.2: the ONE integrity writer; a mismatch records FAILED_RESUME and keeps the trusted fingerprint.
+            lifecycle_record_start_verification "$ENV_NAME" "$(cat "$RUNNER_TEMP/verify-evidence.json")"
+            i3_record "$ENV_NAME" verifyExecution "$(jq -c '{executionName: .executionName}' "$RUNNER_TEMP/verify-evidence.json")"
+          fi
+
+  finish-bind:
+    needs: [plan-bind, bind]
+    if: inputs.action == 'bind'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      OP_INPUT: ${{ inputs.operation_id }}
+      CONFIRM: ${{ inputs.confirm }}
+      CORRELATION_ID: ${{ inputs.correlation_id }}
+      PROBE_RUN_ID: ${{ inputs.probe_run_id }}
+      RETRY_CERTIFICATE: ${{ inputs.retry_certificate }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
+      NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
+      NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID: ${{ secrets.NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login (LIFECYCLE)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: DNS-3 HTTPS, health and 401 on the stable hostnames; -> RESUME_AWAITING_AUTH_ATTESTATION (operator checkpoint)
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_continue "$ENV_NAME" "$OP_INPUT" RESUME
+          [ "$(lifecycle_state_of "$ENV_NAME")" = RESUME_VERIFYING ] || { echo "::error::verification did not complete"; exit 1; }
+          fe=$(lc_cli targets --environment "$ENV_NAME" | jq -r .hostnames.frontend)
+          be=$(lc_cli targets --environment "$ENV_NAME" | jq -r .hostnames.backend)
+          ok=false
+          for _ in $(seq 1 30); do
+            [ "$(http_status "https://$be/health")" = "200" ] && [ "$(http_status "https://$fe/")" = "200" ] && { ok=true; break; }
+            sleep 10
+          done
+          [ "$ok" = true ] || { echo "::error::backend /health or frontend did not return 200 on the stable hostnames"; exit 1; }
+          [ "$(http_status "https://$be/api/v1/oqi/command-center")" = "401" ] || { echo "::error::unauthenticated OQI request was not rejected with 401"; exit 1; }
+          i3_https_valid "$fe" && i3_https_valid "$be" || { echo "::error::DNS-3: HTTPS is not valid (chain, CN/SAN, or expiry within 30 days)"; exit 1; }
+          lifecycle_transition "$ENV_NAME" RESUME_AWAITING_AUTH_ATTESTATION
+          echo "::notice::OPERATOR CHECKPOINT: after a real authenticated browser session on https://$fe, dispatch 'Attest Noetva Environment Authentication' with operation_id=$OP_INPUT. Resume is not READY until then."
+
+  abort:
+    if: inputs.action == 'abort'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      OP_INPUT: ${{ inputs.operation_id }}
+      CONFIRM: ${{ inputs.confirm }}
+      CORRELATION_ID: ${{ inputs.correlation_id }}
+      PROBE_RUN_ID: ${{ inputs.probe_run_id }}
+      RETRY_CERTIFICATE: ${{ inputs.retry_certificate }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
+      NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
+      NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID: ${{ secrets.NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate inputs (before any login)
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          lifecycle_require_env "$ENV_NAME"
+          i3_validate_correlation "$CORRELATION_ID"
+
+      - name: Azure login (LIFECYCLE)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Abort -> FAILED_RESUME; then CONTAINMENT stops apps and PostgreSQL (the environment is retained)
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_continue "$ENV_NAME" "$OP_INPUT" RESUME
+          [ "$CONFIRM" = "ABORT-RESUME-$ENV_NAME-g$(i3_operation_generation "$ENV_NAME")" ] || { echo "::error::confirm must be ABORT-RESUME-<env>-g<generation>"; exit 1; }
+          lifecycle_fail_current_operation "$ENV_NAME" "Resume aborted by the operator"
+          ownership_release "$ENV_NAME"
+          i3_resume_contain "$ENV_NAME" "$RG"
+
+  reconcile:
+    if: inputs.action == 'reconcile-mutation'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      OP_INPUT: ${{ inputs.operation_id }}
+      CONFIRM: ${{ inputs.confirm }}
+      CORRELATION_ID: ${{ inputs.correlation_id }}
+      PROBE_RUN_ID: ${{ inputs.probe_run_id }}
+      RETRY_CERTIFICATE: ${{ inputs.retry_certificate }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
+      NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
+      NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID: ${{ secrets.NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login (HIBERNATION)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_HIBERNATION_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Observe the target twice (read-only), at least 5 minutes apart
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          [ "$CONFIRM" = "RECONCILE-$ENV_NAME" ] || { echo "::error::confirm must be RECONCILE-<env>"; exit 1; }
+          i3_reconcile_observe_pair "$ENV_NAME" "$RUNNER_TEMP/observations.json"
+
+      - name: Azure login (LIFECYCLE)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Protected record first, then the ownership clear; the operation fails for a governed retry
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_reconcile_commit "$ENV_NAME" "$RG" "$RUNNER_TEMP/observations.json" RESUME
+
+  on-failure:
+    needs: [begin, deploy, recreated, plan-bind, bind, finish-bind]
+    if: failure() && (inputs.action == 'begin' || inputs.action == 'bind')
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      ENV_NAME: ${{ inputs.environment }}
+      RG: rg-noetva-${{ inputs.environment }}
+      OP_INPUT: ${{ inputs.operation_id }}
+      CONFIRM: ${{ inputs.confirm }}
+      CORRELATION_ID: ${{ inputs.correlation_id }}
+      PROBE_RUN_ID: ${{ inputs.probe_run_id }}
+      RETRY_CERTIFICATE: ${{ inputs.retry_certificate }}
+      NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
+      NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
+      NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID: ${{ secrets.NOETVA_VERIFY_EXECUTOR_PRINCIPAL_ID }}
+      GH_TOKEN: ${{ github.token }}
+      OP: ${{ needs.begin.outputs.operation || inputs.operation_id }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login (LIFECYCLE)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.NOETVA_LIFECYCLE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: FAILED_RESUME + containment if no intent is unresolved; never force-release
+        run: |
+          set -uo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          [ -n "$OP" ] || { echo "::error::no operation was started"; exit 1; }
+          if i3_continue "$ENV_NAME" "$OP" RESUME; then
+            lifecycle_fail_current_operation "$ENV_NAME" "Resume failed (run ${GITHUB_RUN_ID})" || true
+            ownership_release "$ENV_NAME" && i3_resume_contain "$ENV_NAME" "$RG" || true
+          else
+            echo "::warning::an intent is unresolved or OUTCOME_UNKNOWN: run this workflow with action=reconcile-mutation"
+          fi
+          exit 1

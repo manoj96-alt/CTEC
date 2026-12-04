@@ -9,7 +9,10 @@
 //   * tables noetvalifecycle<env> (protected state) and noetvaownership<env>
 //     (coordination; CDD-096 s.9) and container verify-evidence-<env> with
 //     exact-object RBAC (B-02);
-//   * heartbeat DCR + alerts (s.16).
+//   * heartbeat DCR + alerts (s.16);
+//   * AZCO-I3 (CDD-097 s.14/s.15.1): id-hibernation-<env> with its exact-scope grants
+//     and the immutable manifests-<env> container (deployed at I3-RT CP only);
+//   * E97-2 s.4.9: id-lifecycle-<env> exact-scope inventory reads (P-2/P-3/P-4/P-7).
 // The verify-job Deny policy (verify-job-policy.bicep, RT-5a) and the job
 // itself (db-verify-deploy.bicep, RT-5b) are deployed separately because they
 // pin the verify image digest, which exists only after the image push.
@@ -126,6 +129,59 @@ module storage 'modules/lifecycle-state-storage.bicep' = {
   }
 }
 
+// ---- AZCO-I3: hibernation identity and manifest storage (CDD-097 s.14) -------------
+module hibernation 'modules/hibernation-identity.bicep' = {
+  name: 'azco-hibernation-identity'
+  scope: rg
+  params: {
+    part: 'identity'
+    namePrefix: namePrefix
+    location: location
+    tags: tags
+    githubRepository: githubRepository
+    githubOidcSubjectPrefix: githubOidcSubjectPrefix
+    environments: environments
+  }
+}
+
+module hibernationEnvironment 'modules/hibernation-identity.bicep' = [for (env, i) in environments: {
+  name: 'azco-hibernation-environment-${env}'
+  scope: resourceGroup('rg-noetva-${env}')
+  params: {
+    part: 'environment'
+    environmentName: env
+    hibernationPrincipals: [{ env: env, principalId: hibernation.outputs.principalIds[i] }]
+    roleIds: hibernation.outputs.roleIds
+  }
+}]
+
+module hibernationStorage 'modules/hibernation-identity.bicep' = {
+  name: 'azco-hibernation-storage'
+  scope: rg
+  params: {
+    part: 'storage'
+    storageAccountName: storage.outputs.storageAccountName
+    tableWriterRoleId: identity.outputs.tableWriterRoleId
+    tableReaderRoleId: identity.outputs.tableReaderRoleId
+    hibernationPrincipals: [for (env, i) in environments: { env: env, principalId: hibernation.outputs.principalIds[i] }]
+  }
+}
+
+module manifests 'modules/manifest-storage.bicep' = {
+  name: 'azco-manifest-storage'
+  scope: rg
+  params: {
+    storageAccountName: storage.outputs.storageAccountName
+    evidenceReaderRoleId: identity.outputs.evidenceReaderRoleId
+    evidenceCreatorRoleId: identity.outputs.evidenceCreatorRoleId
+    environmentPrincipals: [for (env, i) in environments: {
+      env: env
+      lifecyclePrincipalId: identity.outputs.lifecyclePrincipalIds[i]
+      hibernationPrincipalId: hibernation.outputs.principalIds[i]
+    }]
+  }
+}
+
 // Control-plane roles at each environment RG only -- never subscription-wide.
 module lifecycleOperator 'modules/lifecycle-role-assignment.bicep' = [for (env, i) in environments: {
   name: 'azco-lifecycle-operator-${env}'
@@ -145,6 +201,19 @@ module verifyExecReader 'modules/lifecycle-role-assignment.bicep' = [for (env, i
   }
 }]
 
+// CDD-097 E97-2 s.4.9: id-lifecycle-<env> inventory reads at exact resource scopes
+// (P-2 snet-postgres, P-3 PostgreSQL DNS link, P-4 Key Vault secret metadata, P-7
+// PostgreSQL configurations). P-1/P-5/P-6 ride on lifecycleOperator above.
+module inventoryAccess 'modules/lifecycle-inventory-access.bicep' = [for (env, i) in environments: {
+  name: 'azco-lifecycle-inventory-${env}'
+  scope: resourceGroup('rg-noetva-${env}')
+  params: {
+    environmentName: env
+    lifecyclePrincipalId: identity.outputs.lifecyclePrincipalIds[i]
+    inventoryRoleIds: identity.outputs.inventoryRoleIds
+  }
+}]
+
 output environmentsValidated bool = assertOnlyDevDemo
 output storageAccountName string = storage.outputs.storageAccountName
 output verifyExecutorRoleId string = identity.outputs.verifyExecutorRoleId
@@ -154,3 +223,5 @@ output lifecycleClientIds array = identity.outputs.lifecycleClientIds
 output verifyExecClientIds array = verifyExec.outputs.clientIds
 output verifyExecPrincipalIds array = verifyExec.outputs.principalIds
 output heartbeatIngestUrls array = heartbeat.outputs.ingestUrls
+// OPERATIONALLY-SENSITIVE: stored as the GitHub environment SECRET NOETVA_HIBERNATION_CLIENT_ID (I3-RT GH).
+output hibernationClientIds array = hibernation.outputs.clientIds

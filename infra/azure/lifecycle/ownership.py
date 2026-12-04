@@ -42,6 +42,8 @@ class OwnerKind(str, Enum):
     ATTEST = "ATTEST"
     VERIFY = "VERIFY"
     RECONCILE_MUTATION = "RECONCILE_MUTATION"
+    HIBERNATE = "HIBERNATE"  # AZCO-I3 (CDD-097 s.7.4)
+    RESUME = "RESUME"
 
 
 class Condition(str, Enum):
@@ -63,8 +65,17 @@ OPERATION_DEADLINE = {
     OwnerKind.ATTEST: timedelta(minutes=15),
     OwnerKind.VERIFY: timedelta(minutes=30),
     OwnerKind.RECONCILE_MUTATION: timedelta(hours=1),
+    # CDD-095 s.15.1: 24 h, to accommodate the human checkpoints.
+    OwnerKind.HIBERNATE: timedelta(hours=24),
+    OwnerKind.RESUME: timedelta(hours=24),
 }
-DEADLINE_PROTECTED = frozenset({OwnerKind.START, OwnerKind.BASELINE, OwnerKind.DEPLOY})
+DEADLINE_PROTECTED = frozenset({OwnerKind.START, OwnerKind.BASELINE, OwnerKind.DEPLOY, OwnerKind.HIBERNATE, OwnerKind.RESUME})
+# Who may take over a deadline-protected owner AFTER its deadline (CDD-097 s.7.4).
+# A lapsed lease at a human checkpoint never permits takeover before the deadline.
+_AFTER_DEADLINE = {
+    OwnerKind.HIBERNATE: frozenset({OwnerKind.HIBERNATE, OwnerKind.CONTAINMENT, OwnerKind.RECONCILE_MUTATION}),
+    OwnerKind.RESUME: frozenset({OwnerKind.CONTAINMENT, OwnerKind.RECONCILE_MUTATION}),
+}
 RECONCILE_SETTLE = timedelta(minutes=10)
 RECONCILE_STABLE_GAP = timedelta(minutes=5)
 UNKNOWN_ALERT_AFTER = timedelta(hours=2)
@@ -148,8 +159,9 @@ def can_takeover(row: Ownership, requested: OwnerKind, now: datetime, evidence: 
     if row.owner_kind in DEADLINE_PROTECTED:
         if row.operation_deadline_at is None or now <= row.operation_deadline_at:
             return False, f"{row.owner_kind.value} operation is protected until its deadline {row.operation_deadline_at}"
-        if requested not in (OwnerKind.CONTAINMENT, OwnerKind.STOP, OwnerKind.RECONCILE_MUTATION):
-            return False, "only CONTAINMENT, manual STOP or reconciliation may take over after the deadline"
+        permitted = _AFTER_DEADLINE.get(row.owner_kind, frozenset({OwnerKind.CONTAINMENT, OwnerKind.STOP, OwnerKind.RECONCILE_MUTATION}))
+        if requested not in permitted:
+            return False, f"only {', '.join(sorted(k.value for k in permitted))} may take over an expired {row.owner_kind.value}"
     elif row.owner_kind is OwnerKind.STOP and requested not in (OwnerKind.STOP, OwnerKind.RECONCILE_MUTATION):
         return False, "an expired STOP may only be recovered by STOP or reconciled"
     reasons = _takeover_evidence_reasons(evidence, now)
@@ -278,6 +290,14 @@ STATE_KINDS = {
 }
 UPDATE_KINDS = frozenset({"app_update", "job_update"})
 JOB_START_KINDS = frozenset({"verify_job_start", "migration_job_start", "golden_restore_start"})
+# AZCO-I3 (E97-1 s.4): kind -> (observation field, APPLIED values, NOT_APPLIED values).
+# Every I3 mutation is idempotent; a non-terminal observation is AMBIGUOUS.
+I3_PRESENCE_KINDS = {
+    "i3_delete": ("present", {False}, {True}),
+    "i3_cert_delete": ("present", {False}, {True}),
+    "i3_hostname_add": ("present", {True}, {False}),
+    "i3_acr_lock": ("locked", {True}, {False}),
+}
 TERMINAL_EXECUTION = frozenset({"Succeeded", "Failed", "Stopped", "Degraded"})
 TERMINAL_PROVISIONING = frozenset({"Succeeded", "Failed", "Canceled"})
 
@@ -365,6 +385,32 @@ def reconcile_outcome(pending: PendingMutation, e: ReconcileEvidence, now: datet
         if not relevant and e.activity_start_events == 0:
             return Verdict.NOT_APPLIED, "no execution and no accepted start since the intent"
         return Verdict.AMBIGUOUS, f"{len(relevant)} executions since the intent and the start cannot be attributed"
+    if kind in I3_PRESENCE_KINDS:
+        field, applied, not_applied = I3_PRESENCE_KINDS[kind]
+        if obs.get("provisioningState") in ("Deleting", "InProgress", "Updating", "Creating", "Pending"):
+            return Verdict.AMBIGUOUS, f"provisioningState={obs.get('provisioningState')!r} is not terminal"
+        value = obs.get(field)
+        if value in applied:
+            return Verdict.APPLIED, f"{field}={value}"
+        if value in not_applied:
+            return Verdict.NOT_APPLIED, f"{field}={value}"
+        return Verdict.AMBIGUOUS, f"{field}={value!r} could not be observed"
+    if kind == "i3_alert_set":
+        if pending.expected not in ("true", "false") or not isinstance(obs.get("enabled"), bool):
+            return Verdict.AMBIGUOUS, "alert intent or observation incomplete"
+        applied = obs["enabled"] == (pending.expected == "true")
+        return (Verdict.APPLIED if applied else Verdict.NOT_APPLIED), f"enabled={obs['enabled']}"
+    if kind in ("i3_deploy", "i3_cert_create"):
+        state = obs.get("provisioningState")
+        if obs.get("present") is False:
+            return Verdict.NOT_APPLIED, "the deployment/certificate does not exist"
+        if state not in TERMINAL_PROVISIONING:
+            return Verdict.AMBIGUOUS, f"provisioningState={state!r} is not terminal"
+        if state == "Succeeded" and (kind == "i3_cert_create" or obs.get("reconciled") is True):
+            return Verdict.APPLIED, f"{state} and reconciled"
+        # Failed/Canceled, or Succeeded without the AM-R1 reconciliation: the intended
+        # configuration is not in place; the operation fails and a governed retry follows.
+        return Verdict.NOT_APPLIED, f"{state}; reconciled={obs.get('reconciled')}"
     return Verdict.AMBIGUOUS, f"no reconciliation rule for {kind}"
 
 

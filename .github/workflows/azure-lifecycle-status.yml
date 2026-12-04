@@ -3,6 +3,8 @@ name: Check Noetva Environment Status
 # CDD-095: read-only operator view. Prints PUBLIC-SAFE values only (state
 # names, timestamps, operation kinds, booleans) -- never resource IDs,
 # principal IDs, fingerprints or az output (s.17: public workflow logs).
+run-name: "azure-lifecycle-status ${{ inputs.environment }} ${{ inputs.correlation_id || 'manual' }}"
+
 on:
   workflow_dispatch:
     inputs:
@@ -11,6 +13,11 @@ on:
         required: true
         type: choice
         options: [dev, demo]
+      correlation_id:
+        description: "Optional UUIDv4 correlation ID (operator CLI, CDD-097 s.11.2)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   id-token: write
@@ -24,8 +31,17 @@ jobs:
       ENV_NAME: ${{ inputs.environment }}
       RG: rg-noetva-${{ inputs.environment }}
       NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      CORRELATION_ID: ${{ inputs.correlation_id }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Validate correlation ID (CDD-097 s.11.2; before any login)
+        env:
+          CORRELATION_ID: ${{ inputs.correlation_id }}
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_validate_correlation "${CORRELATION_ID:-}"
 
       - name: Azure login (environment lifecycle identity)
         uses: azure/login@v2
@@ -61,3 +77,6 @@ jobs:
           fingerprint recorded:      $([ "$(field contentFingerprint)" = "-" ] && echo no || echo yes) (at $(field fingerprintAt), origin $(field baselineOrigin))
           integrity failure:         $(field integrityFailureVerdict) (since $(field integrityFailureAt); start operation $(field integrityFailureOperationId)) -- see guide Part 39a
           EOF
+          # CDD-097 s.11.3: exactly one machine-readable azco-status/v1 line (PUBLIC-SAFE fields only).
+          lc_cli status-report --environment "$ENV_NAME" --current-row-json "$row" --ownership-row-json "$ownrow" \
+            --correlation-id "$CORRELATION_ID" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" | jq -r .line
