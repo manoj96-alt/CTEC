@@ -34,6 +34,10 @@ Everything below is a GitHub Actions "Run workflow" click. Only `dev` and `demo`
 - `db-bootstrap/003_create_verify_role.sql`: SELECT-only role. **Creating it in Azure is a separate DB authorization.**
 - `lifecycle-main.bicep` (control plane, Dev-only default), `db-verify-deploy.bicep` (RT-5b), `modules/verify-job-policy.bicep` (RT-5a), `modules/lifecycle-heartbeat.bicep`, `modules/{lifecycle-identity,verify-exec-identity,dbverify-identity,lifecycle-state-storage}.bicep`.
 
+**AZCO-I2 additions (SOURCE; never deployed by I2):**
+- `app-tier-resume.bicep`: RG-scoped recreation of the ephemeral application tier only (managed environment, backend, frontend, migrate, Demo golden-restore). It has no persistent resource, no admin parameter, no role assignment and no federated credential; one digest per workload; the stable domains are fixed (G-1). Contract: guide Part 27.1R. The I2 section of `validation/lifecycle_static_checks.py` evaluates it offline with `bicep snapshot` and rejects adversarial mutations.
+- `docs/deployment/azure/DR-BOOTSTRAP-001.md`: separately authorized recovery of the database roles and grants. The lifecycle never runs bootstrap. The bootstrap jobs stay until G-4 approval and the prerequisites listed in that document are closed.
+
 **Verification (local only):**
 ```bash
 python3 -m pytest -p no:cacheprovider infra/azure/lifecycle infra/azure/db-verify   # V0 (+ V2 interleavings)
