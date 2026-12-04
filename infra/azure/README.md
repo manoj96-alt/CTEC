@@ -116,6 +116,37 @@ Running the chain as `noetva_migrate` (a plain, non-superuser login) failed on m
 - `db-bootstrap/002_validate_role_privileges.sql` was run for real as `noetva_app` against the fully-migrated 126-table schema: `CREATE TABLE` → **permission denied for schema public**; `ALTER`/`DROP` on an existing table → **must be owner of table** (both correctly rejected); a real `SELECT` → succeeds. A live-INSERT probe of the tenant-isolation FK was replaced with a `pg_constraint` catalog check (a live INSERT would have failed for an unrelated, non-tenant FK on an unseeded database, which would have looked like a false failure) — confirmed all 4 sampled composite tenant-qualified FKs exist with the correct `(tenant_id, entity_id)` column pairs.
 - Confirmed empirically, not just by design: `noetva_app` automatically receives `SELECT`/`INSERT`/`UPDATE`/`DELETE` on every table `noetva_migrate` creates, with zero manual re-grant step, via `ALTER DEFAULT PRIVILEGES`.
 
+## Bootstrap recovery proof (CDD-097 §9.5, G4P) — local Docker only
+
+**Status: DOCKER-PROVEN only.** `db-bootstrap/docker_recovery_proof.sh` runs the real, unmodified bootstrap image (this directory's `db-bootstrap/Dockerfile` → `scripts/run_db_bootstrap.sh` → `001`) against a disposable `postgres:17-alpine` with TLS on, on a temporary Docker network. It never touches Azure, Key Vault, a real credential or a real database. Every password is random, kept in `0600` files in a `0700` temp directory, and never printed. Everything named `azco-g4p-*` is removed at the end.
+
+```bash
+infra/azure/db-bootstrap/docker_recovery_proof.sh   # prints DOCKER RECOVERY PROOF: PASS (n/n) or FAIL with the failing cases
+```
+
+| Case | What it proves |
+|---|---|
+| G4P(1) | Fresh run succeeds; `noetva_app` / `noetva_migrate` have the declared attributes; `002_validate_role_privileges.sql` passes as `noetva_app` over TLS |
+| G4P(2) | A second identical run gives a byte-identical snapshot of role attributes, table/usage grants, database/schema/relation/default ACLs and the object list |
+| G4P(3) | The per-table content hash (ordered, all columns) of the real migration head plus seeders is unchanged after **every** run, failed or not |
+| G4P(4) | `noetva_verify` (`003`) attributes and grants are unchanged |
+| G4P(R) | A dropped `noetva_app` and revoked `noetva_migrate` grants are restored by one run |
+| G4P(5a) | The bootstrap container is killed while blocked mid-script; a re-run with the same values converges |
+| G4P(5b) | An induced statement failure (lock timeout mid-script) stops the run; a re-run with the same values converges |
+| G4P(6) | A wrong app value breaks `noetva_app` login and the synthetic application DSN; a re-run with the correct value restores both; data and privileges unchanged |
+| G4P(N) | Missing input, a non-admin authority and a wrong admin value are each refused and change nothing |
+| G4P(W) | With the application role broken, `noetva_verify` still logs in and the real db-verify image returns PASS with the trusted fingerprints (the §9.3 recovery window has no circular dependency) |
+| G4P(7) | No test password, DSN or row value appears in any captured output |
+| G4P(8) | Containers, network, images and temp directory removed; no `azco` container remains |
+
+**What it does not prove (RUNTIME-UNPROVEN):**
+- **Admin semantics.** Locally the admin is a PostgreSQL superuser; the Flexible Server administrator is not. On stock PostgreSQL 17, a non-superuser `CREATEROLE` admin gets only `ADMIN` (not `INHERIT`/`SET`) on roles it creates (`createrole_self_grant` empty), and `001` then fails at `ALTER DEFAULT PRIVILEGES FOR ROLE noetva_migrate` and, on a populated database, at `GRANT … ON ALL TABLES` (tables owned by `noetva_migrate`). Azure's first Dev bootstrap succeeded on an empty database, so Azure's admin differs from that stock case, but a re-run on a **populated** Azure database (rotation R-5, DR) has never been observed. Before rotation, confirm the admin's effective membership in `noetva_migrate` (a separately authorized read-only DB check).
+- Key Vault delivery, the Container Apps job, VNet connectivity, the `azure.extensions` allow-list and Flexible Server TLS.
+
+**Server-log exposure (observation).** PostgreSQL logs the text of a failed statement (`log_min_error_statement = error`). `001` passes passwords as literals in `ALTER ROLE … WITH PASSWORD`, so a **failed** `ALTER ROLE` writes the password to the server log. The proof shows this for the refused non-admin run and reports it as an observation; client-side outputs stay clean. In Azure, treat any value used in a failed bootstrap run as exposed, and rotate it.
+
+A PASS on the reviewed `main` commit is required before any G-4 retirement authorization, and is recommended before credential rotation (CDD-097 §9.5, §9.6).
+
 ## Entra External ID — tenant_id claim mechanism (Section 27, hard gate)
 
 Independently verified against current Microsoft documentation (`custom-extension-tokenissuancestart-configuration`, external-tenant tab present and current): a **custom authentication extension** on the **`TokenIssuanceStart`** event, attached to the **resource (API) application registration** — not merely the client/SPA app — **can** inject a custom claim (mapped to any `JwtClaimType` name, including exactly `tenant_id`) into the **access token** the backend actually validates. This is real, current, and applies to external tenants. **Not a STOP.**
