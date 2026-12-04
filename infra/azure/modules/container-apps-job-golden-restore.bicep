@@ -45,6 +45,9 @@ param keyVaultSecretRefs array = []
 @description('Plain (non-secret) environment variables -- MUST include CTEC_ENVIRONMENT=demo, CTEC_GOLDEN_DEMO_RESTORE_ALLOWED=true, and CTEC_GOLDEN_RESTORE_EXPECTED_HOST set to the dedicated demo PostgreSQL server\'s own FQDN (CDD-087 §9 Checks 2/3).')
 param envVars array = []
 
+@description('CDD-095 D-01 / AZCO-I2: workload profile this job runs on. Must name a profile declared on the Container Apps Environment (live parity: Consumption).')
+param workloadProfileName string = 'Consumption'
+
 var keyVaultSecrets = [for ref in keyVaultSecretRefs: {
   name: ref.name
   keyVaultUrl: ref.keyVaultUrl
@@ -80,6 +83,7 @@ resource goldenRestoreJob 'Microsoft.App/jobs@2024-03-01' = {
   }
   properties: {
     environmentId: environmentId
+    workloadProfileName: workloadProfileName
     configuration: {
       triggerType: 'Manual'
       replicaTimeout: 900

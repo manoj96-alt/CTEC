@@ -153,6 +153,35 @@ resource outcomeUnknown 'Microsoft.Insights/scheduledQueryRules@2023-03-15-previ
   }
 }]
 
+// AZCO-I3 (CDD-097 s.10.1): a Hibernate/Resume past its 24 h deadline while no workflow
+// runs (posted by the restart monitor as Outcome DEADLINE_EXCEEDED) alerts the operator.
+resource deadlineExceeded 'Microsoft.Insights/scheduledQueryRules@2023-03-15-preview' = [for w in environmentWriters: {
+  name: 'alert-noetva-deadline-exceeded-${w.env}'
+  location: location
+  tags: tags
+  properties: {
+    displayName: 'Noetva ${w.env}: Hibernate/Resume operation deadline exceeded (containment / operator action)'
+    severity: 1
+    enabled: true
+    scopes: [workspace.id]
+    evaluationFrequency: 'PT1H'
+    windowSize: 'PT6H'
+    criteria: {
+      allOf: [
+        {
+          query: '${tableName} | where Environment == "${w.env}" and Outcome == "DEADLINE_EXCEEDED"'
+          timeAggregation: 'Count'
+          operator: 'GreaterThan'
+          threshold: 0
+          failingPeriods: { numberOfEvaluationPeriods: 1, minFailingPeriodsToAlert: 1 }
+        }
+      ]
+    }
+    autoMitigate: true
+    actions: { actionGroups: [actionGroup.id] }
+  }
+}]
+
 // Logs Ingestion URL per environment, for the GitHub *secret*
 // NOETVA_HEARTBEAT_INGEST_URL (OPERATIONALLY-SENSITIVE: never committed).
 output ingestUrls array = [for (w, i) in environmentWriters: '${dcr[i].properties.endpoints.logsIngestion}/dataCollectionRules/${dcr[i].properties.immutableId}/streams/${streamName}?api-version=2023-01-01']

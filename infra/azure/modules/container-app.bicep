@@ -76,8 +76,14 @@ param memory string = '1Gi'
 @description('HTTP concurrent-request scaling threshold per replica')
 param httpConcurrentRequests int = 50
 
-@description('CDD-077 R12: optional custom-domain bindings, each {name, certificateId} referencing an Azure-managed certificate already provisioned via `az containerapp env certificate create` (the CNAME/TXT domain-control-validation flow is not reproducible as a plain Bicep create -- this only represents an existing binding). Empty by default; every environment other than dev\'s frontend remains unaffected until explicitly onboarded.')
+@description('CDD-077 R12 / CDD-095 AZCO-I2: optional custom-domain bindings, each {name, bindingType?, certificateId?}. bindingType is SniEnabled (default; certificateId required: an Azure-managed certificate already provisioned via `az containerapp env certificate create`, because the CNAME/TXT domain-control-validation flow is not reproducible as a plain Bicep create) or Disabled (hostname added, no certificate yet: the CDD-095 s.15.1 step-5 state; certificateId must be absent). Empty by default.')
 param customDomains array = []
+
+@description('CDD-095 D-01 / AZCO-I2: workload profile this app runs on. Must name a profile declared on the Container Apps Environment (live parity: Consumption).')
+param workloadProfileName string = 'Consumption'
+
+@description('CDD-097 s.6 (AM-R1): deterministic Resume revision suffix azco-<generation>. Empty (default) = platform-generated suffix; main.bicep never passes it.')
+param revisionSuffix string = ''
 
 var keyVaultSecrets = [for ref in keyVaultSecretRefs: {
   name: ref.name
@@ -90,10 +96,18 @@ var secretEnvVars = [for ref in keyVaultSecretRefs: {
   secretRef: ref.name
 }]
 
+// AZCO-I2: the binding type is explicit. A binding is never silently
+// downgraded or upgraded: SniEnabled without a certificate, Disabled with a
+// certificate, or any other type fails the deployment before any resource
+// changes (ARM fail()).
 var customDomainBindings = [for cd in customDomains: {
   name: cd.name
-  certificateId: cd.certificateId
-  bindingType: 'SniEnabled'
+  bindingType: contains(['SniEnabled', 'Disabled'], cd.?bindingType ?? 'SniEnabled')
+    ? cd.?bindingType ?? 'SniEnabled'
+    : fail('custom domain ${cd.name}: bindingType must be SniEnabled or Disabled')
+  certificateId: (cd.?bindingType ?? 'SniEnabled') == 'SniEnabled'
+    ? (empty(cd.?certificateId ?? '') ? fail('custom domain ${cd.name}: SniEnabled requires certificateId') : cd.certificateId)
+    : (empty(cd.?certificateId ?? '') ? null : fail('custom domain ${cd.name}: Disabled must not carry a certificateId'))
 }]
 
 resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
@@ -108,6 +122,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
   }
   properties: {
     managedEnvironmentId: environmentId
+    workloadProfileName: workloadProfileName
     configuration: {
       activeRevisionsMode: 'Single'
       registries: [
@@ -126,6 +141,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
       }
     }
     template: {
+      revisionSuffix: empty(revisionSuffix) ? null : revisionSuffix
       containers: [
         {
           name: name

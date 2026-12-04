@@ -312,6 +312,94 @@ ALL = [check_no_forbidden_roles, check_cicd_roles, check_cicd_assignments, check
        check_state_separation, check_verify_image_and_probe, check_bicep_builds]
 
 
+# ===== CDD-097 s.15.1 (AZCO-I3): append-only rules for the hibernation identity, and the
+# erratum E97-2 s.4.9 rule for the id-lifecycle inventory reads. Existing rules unchanged.
+
+I3_STATE_WRITERS = STATE_WRITERS + ("i3_fence_write", "i3_protect_intent", "i3_protect_clear", "i3_record", "i3_acquire", "i3_continue",
+                                    "i3_unit_prepare", "i3_reconcile_commit", "i3_pg_config_verify", "i3_resume_contain")
+
+
+def check_hibernation_identity() -> None:
+    hib = read(MODULES / "hibernation-identity.bicep")
+    # 1. scan ALL Bicep: a state-table writer role is granted to id-lifecycle-<env> only.
+    state_writers = []
+    for path in all_bicep():
+        src = read(path)
+        for m in re.finditer(r"resource (\w+) 'Microsoft\.Authorization/roleAssignments@[^']+' = [^\n]*\n\s*scope: (\w+)\[i\][\s\S]*?roleDefinitionId: (\w+)", src):
+            scope_res = m.group(2)
+            decl = re.search(rf"resource {scope_res} 'Microsoft\.Storage/storageAccounts/tableServices/tables@[^']+'[\s\S]*?name: '([^']+)'", src)
+            is_state = decl is not None and decl.group(1).startswith("noetvalifecycle")
+            if scope_res == "tables" and path.name == "lifecycle-state-storage.bicep":
+                is_state = True
+            if is_state and "Writer" in m.group(3):
+                state_writers.append(f"{path.name}:{m.group(1)}")
+    st = read(MODULES / "lifecycle-state-storage.bicep")
+    lifecycle_only = re.findall(r"scope: tables\[i\]\s*\n\s*name: guid\(tables\[i\]\.id, p\.(\w+), tableWriterRoleId\)", st) == ["lifecyclePrincipalId"]
+    check("[STATIC] P1-I3-state-table-writer-only-id-lifecycle-all-bicep", lifecycle_only and state_writers == ["lifecycle-state-storage.bicep:tableLifecycle"]
+          or lifecycle_only and all(w.startswith("lifecycle-state-storage.bicep:") for w in state_writers),
+          f"state-table writer assignments: {state_writers}")
+    # 2. id-hibernation table roles: exactly ownership-writer + state-reader.
+    table_assignments = sorted(re.findall(r"scope: (\w+)\[i\]\n\s*name: guid\(\w+\[i\]\.id, h\.principalId, (\w+)\)", hib))
+    check("[STATIC] P1-I3-hibernation-table-roles-exact",
+          table_assignments == [("hibernationOwnershipTables", "tableWriterRoleId"), ("stateTables", "tableReaderRoleId")]
+          and "'noetvalifecycle${h.env}'" in hib and "'noetvaownership${h.env}'" in hib,
+          str(table_assignments))
+    # 3. no Microsoft.Authorization action in any hibernation role.
+    roles = hib[hib.index("var hibernationRoles = {"):hib.index("resource roles ")]
+    auth = re.findall(r"'(Microsoft\.Authorization/[^']+)'", roles)
+    check("[STATIC] P1-I3-hibernation-roles-no-authorization-action", not auth and "'*'" not in roles and "/*'" not in roles, str(auth) or "none")
+    # 4. hibernation credentials == the HIBERNATION login matrix.
+    logins = set()
+    for wf in sorted(WORKFLOWS.glob("azure-*.yml")):
+        doc = yaml.safe_load(read(wf))
+        for job in (doc.get("jobs") or {}).values():
+            for step in job.get("steps", []) or []:
+                if str(step.get("uses", "")).startswith("azure/login") and "NOETVA_HIBERNATION_CLIENT_ID" in str(step.get("with", {})):
+                    logins.add(wf.name)
+    creds = _bicep_list(hib, "hibernationWorkflowFiles")
+    check("[STATIC] P1-I3-hibernation-credentials-match-login-matrix", creds == logins == {"azure-lifecycle-hibernate.yml", "azure-lifecycle-resume.yml"},
+          f"credentials={sorted(creds)} logins={sorted(logins)}")
+    # 5. no state writer runs under a HIBERNATION login.
+    offenders = []
+    for wf in sorted(WORKFLOWS.glob("azure-*.yml")):
+        doc = yaml.safe_load(read(wf))
+        for jname, job in (doc.get("jobs") or {}).items():
+            logins_seen = []
+            for step in job.get("steps", []) or []:
+                unit = re.search(r"matrix\.unit\.login == '(\w+)'", str(step.get("if", "")))
+                if str(step.get("uses", "")).startswith("azure/login"):
+                    m = re.search(r"NOETVA_(\w+)_CLIENT_ID", str(step.get("with", {}).get("client-id", "")))
+                    logins_seen.append((m.group(1) if m else "?", unit.group(1) if unit else None))
+                    continue
+                active = None
+                for who, only in logins_seen:
+                    if only is None or (unit and only == unit.group(1)):
+                        active = who
+                run = str(step.get("run", ""))
+                if active == "HIBERNATION":
+                    hits = [w for w in I3_STATE_WRITERS if re.search(rf"\b{w}\b", run)]
+                    offenders += [f"{wf.name}:{jname}:{step.get('name', '?')}: {w}" for w in hits]
+    check("[STATIC] P1-I3-no-state-writer-under-hibernation-login", not offenders, "; ".join(offenders) or "state writes only under LIFECYCLE")
+
+
+def check_lifecycle_inventory_reads() -> None:
+    """E97-2 s.4.9: id-lifecycle-<env> holds no Key Vault data action and no new write."""
+    src = read(MODULES / "lifecycle-identity.bicep")
+    op = src[src.index("resource lifecycleOperatorRole "):src.index("resource verifyExecutorReaderRole ")]
+    inv = src[src.index("var inventoryRoles = {"):src.index("output environmentsValidated")]
+    actions = [a for a in re.findall(r"'(Microsoft\.[^'@]+)'", op + inv)]
+    frozen_non_read = {"Microsoft.App/containerApps/start/action", "Microsoft.App/containerApps/stop/action",
+                       "Microsoft.DBforPostgreSQL/flexibleServers/start/action", "Microsoft.DBforPostgreSQL/flexibleServers/stop/action"}
+    writes = [a for a in actions if not a.endswith("/read") and a not in frozen_non_read]
+    data = re.findall(r"dataActions: \[([^\]]*)\]", op + inv)
+    check("[STATIC] P1-E97-2-lifecycle-no-keyvault-data-action-no-new-write",
+          not writes and all(not d.strip() for d in data) and "getSecret" not in op + inv.replace("getSecret/action, which no AZCO role holds", ""),
+          f"non-read actions={writes} dataActions={data}" if writes or any(d.strip() for d in data) else "reads only (plus the frozen I1 start/stop actions); no data action")
+
+
+ALL.extend([check_hibernation_identity, check_lifecycle_inventory_reads])
+
+
 def main() -> int:
     for fn in ALL:
         try:

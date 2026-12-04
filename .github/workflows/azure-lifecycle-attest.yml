@@ -1,8 +1,8 @@
 name: Attest Noetva Environment Authentication
 
 # CDD-095 H-3: an operator performs a real browser login against the started
-# environment and then dispatches this workflow. It continues THE SAME START
-# operation (same operationId, newer fencing token), independently re-checks
+# (or, AZCO-I3, resumed) environment and then dispatches this workflow. It continues
+# THE SAME START or RESUME operation (same operationId, newer fencing token), independently re-checks
 # health/frontend/401, and declares READY only if every READY-contract input
 # holds -- including the db-verify execution and fingerprint equality that the
 # Start run itself recorded for this operation. No user credential exists
@@ -36,6 +36,7 @@ concurrency:
 permissions:
   id-token: write
   contents: read
+  attestations: read  # AZCO-I3 Resume branch only: CDD-097 s.12.2 re-verification at this continuation
 
 env:
   NOETVA_LIFECYCLE_ACTOR: ${{ github.actor }}
@@ -51,6 +52,9 @@ jobs:
       CONFIRM: ${{ inputs.confirm }}
       TTL_HOURS: ${{ inputs.ttl_hours }}
       NOETVA_LIFECYCLE_STORAGE_ACCOUNT: ${{ vars.NOETVA_LIFECYCLE_STORAGE_ACCOUNT }}
+      NOETVA_VERIFY_IMAGE: ${{ vars.NOETVA_VERIFY_IMAGE }}
+      NOETVA_VERIFY_CONTRACT_SHA256: ${{ vars.NOETVA_VERIFY_CONTRACT_SHA256 }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
 
@@ -67,9 +71,21 @@ jobs:
           source infra/azure/lifecycle/az_lifecycle_ops.sh
           lifecycle_require_env "$ENV_NAME"
           [ "$CONFIRM" = "ATTEST-AUTH-${ENV_NAME}-${OP_ID}" ] || { echo "::error::confirmation string does not match"; exit 1; }
-          [ "$(lifecycle_state_of "$ENV_NAME")" = "START_AWAITING_AUTH_ATTESTATION" ] || { echo "::error::environment is not awaiting attestation"; exit 1; }
-          lifecycle_export NOETVA_OPERATION_KIND START
+          case "$(lifecycle_state_of "$ENV_NAME")" in
+            START_AWAITING_AUTH_ATTESTATION) kind=START ;;
+            RESUME_AWAITING_AUTH_ATTESTATION) kind=RESUME ;;   # AZCO-I3 (CDD-097 s.5): Resume READY
+            *) echo "::error::environment is not awaiting attestation"; exit 1 ;;
+          esac
+          lifecycle_export NOETVA_OPERATION_KIND "$kind"
           ownership_continue "$ENV_NAME" "$OP_ID"
+          # CDD-097 s.7.2: a continuation of an I3 operation re-fences the protected state row.
+          # CDD-097 s.12.2: Resume re-verifies the manifest read-back and its attestation at
+          # every continuation, this one included (no fallback, no waiver).
+          if [ "$kind" = RESUME ]; then
+            i3_fence_write "$ENV_NAME"
+            i3_manifest_fetch "$ENV_NAME" "$RUNNER_TEMP/manifest.json"
+            i3_attestation_verify "$ENV_NAME" "$RUNNER_TEMP/manifest.json"
+          fi
           backend=$(az containerapp show -g "$RG" -n "noetva-${ENV_NAME}-eus2-backend" --query properties.configuration.ingress.fqdn -o tsv)
           frontend=$(az containerapp show -g "$RG" -n "noetva-${ENV_NAME}-eus2-frontend" --query properties.configuration.ingress.fqdn -o tsv)
           b=$([ "$(http_status "https://$backend/health")" = "200" ] && echo true || echo false)
