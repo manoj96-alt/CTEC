@@ -1,8 +1,18 @@
 # CDD-097 — Artifact Authorization Erratum E97-3: Pre-V4 Runtime Execution Vehicles and Authorization Closure
 
-**Version:** 0.9
+**Version:** 1.0
 
-**Status:** **DRAFT. NOT SUBMITTED.** Prepared under "NOETVA — AZCO Pre-V4 Architectural Gap Closure and Operational Authorization Finalization", 2026-12-04, for owner review. It has no authority until it is approved, submitted, CR-001-reviewed and merged.
+**Status:** **v1.0, SUBMITTED FOR REVIEW** (governance-only PR; **not merged**).
+- **Design-level acceptance:** "NOETVA — AZCO E97-3 Governance Finalization and G4P Re-verification", 2026-12-04.
+  - VRX option (b) approved with mandatory controls (§3);
+  - ACP approved (§4);
+  - V4P conditionally approved (§5);
+  - the GAP-4 architecture-only resolution approved (§6);
+  - D-2/D-3/D-4/D-5 approved at planning level;
+  - D-6 option (i) (§7.9);
+  - the DORMANT contract approved (§8).
+- **R-97-8 Option A is prepared, not accepted** (§7.1).
+- It has no authority until merged.
 
 **Precedent:**
 - companion erratum, never an in-place rewrite (`CDD-097-Artifact-Authorization-E97-1-…`, `…-E97-2-…`);
@@ -30,30 +40,31 @@
 | `origin/main` | `7642bece0d290247a3190554b8acee8062b30f88` (CDD-095/096/097 FROZEN; E97-1, E97-2; #266 and #267 merged) |
 | PR #260 (I2) | OPEN `c6ceaeba44554068c4bf504f5339e6b1e7c620a7`; merge gated by CDD-095 V4 |
 | PR #265 (I3) | DRAFT `10c50d2edc6a1874208c6244e3feac7ce75638ba`; checkpoint `refs/azco-checkpoints/i3-wip` = `198dddb` |
-| PR #263 (G4P) | OPEN `65bba2d2c82842d67c609f90e6384f6d28ee1271`; base `48a312a`, 9 commits behind `main`; merges cleanly with `main`, #260 and #265; CI 6/6 on the old base |
+| PR #263 (G4P) | OPEN; reviewed head `65bba2d`. Mechanically integrated with `main` as `ab53144` (patch identical); fresh Docker recovery proof PASS 56/56 |
 | Dev (OBS) | Unadopted. No lifecycle plane. `id-cicd` holds Contributor. Key Vault grants are vault-scope. PostgreSQL and apps Stopped (PostgreSQL since 2026-12-02T07:05Z). |
 
-## 2. Findings closed by this erratum
+## 2. Findings and dispositions
 
-| ID | Finding | Section |
-|---|---|---|
-| GAP-1 | No execution vehicle for RT-4 (`003_create_verify_role.sql` inside the private network) | §3 |
-| GAP-2 | V4 attestation-capability test has no vehicle on `main` (circular with I3) | §4 |
-| GAP-3 | No vehicle for the V4 runtime negatives (real 412; foreign-scope write refusal; DCR attribution override) | §5 |
-| GAP-4 | Phase R cites DR-BOOTSTRAP-001, which exists only on unmerged #260 | §6 |
-| N-1 | CDD-097 "H-1 (start-direction binding of I1 paths)" collides with CDD-095 H-1 (registry decision) and has no frozen option set | §7.1 |
-| N-2 | CDD-096 §7.3 creates the temporary probe credential "at RT-P1-5", but RT-P1-4 needs it (guide Part 37a creates it at RT-P1-4) | §7.2 |
-| N-3 | RT-P1-4 "per identity" positive login is impossible before RT-6 secrets; N14 needs the lifecycle client-ID secrets | §7.2 |
-| N-4 | RT-P1-10 follows RT-P1-9 (Demo), but V4 (Dev) needs RT-P1-11 evidence | §7.3 |
-| N-5 | P8 needs `dev` deploy variables that no RT step authorizes; migration scope and data effect unstated | §7.4 |
-| N-6 | RT-5a: Azure Policy assignment propagation delay can produce a false E1 FAIL | §7.5 |
-| N-7 | The RT-2 missing-heartbeat alert fires while Dev is unconfigured (RT-2 → RT-6) | §7.6 |
-| N-8 | "Protected storage" for operator-held OS evidence (U-2 digest, RT-P1-0 snapshot) is undefined; the operator has no lifecycle-storage data role | §7.7 |
-| N-9 | DORMANT observation: clock start, interruptions and H-2 interplay are undefined | §8 |
-| N-10 | Budget change mechanism (H-14) | §7.8 |
-| N-11 | RT-1 `demo` scope (D-6) | §7.9 |
-| N-12 | Unexpected database sessions (§13.4 platform allowlist empty) | §7.10 |
-| N-13 | Local image builds on non-amd64 workstations; build provenance | §7.11 |
+| ID | Finding | Disposition | Section |
+|---|---|---|---|
+| GAP-1 | No execution vehicle for RT-4 (`003` inside the private network) | **CLOSED (design):** VRX, single-transaction, SQL digest frozen, disposable, cleanup verified | §3 |
+| GAP-2 | V4 attestation-capability test has no vehicle (circular with I3) | **CLOSED (design):** ACP-1…7, including manifest non-substitution | §4 |
+| GAP-3 | No vehicle for the V4 negatives (412; foreign scope; DCR override) | **CLOSED (design, conditional):** V4P with well-formed bounded requests, an exact response classification and temporary credentials. V4 STOPs if safe evidence is not obtained. | §5 |
+| GAP-4 | Phase R cites DR-BOOTSTRAP-001 (unmerged I2) | **CLOSED (architecture-only):** CDD-097 §9.4 self-sufficient; R-5 contract and U-2 order frozen | §6 |
+| N-1 | "H-1" identifier collision; no option set | **CLOSED (identifier + options).** Owner decision **OPEN** (R-97-8 record). | §7.1 |
+| N-2 | Probe credential timing (RT-P1-4 vs RT-P1-5) | **CLOSED:** RT-P1-4 | §7.2 |
+| N-3 | RT-P1-4 positive scope; N14/N15 secrets | **CLOSED:** secrets named; positive proof scoped | §7.2 |
+| N-4 | RT-P1-10 Dev portion vs V4 | **CLOSED:** permitted before V4 | §7.3 |
+| N-5 | P8 variables unassigned; migration and data effects | **CLOSED:** RT-6b; scope 0047–0049; atomicity proven locally; app-gating verified; 0048 is a STOP | §7.4 |
+| N-6 | Policy propagation false FAIL | **CLOSED:** wait and re-run rule | §7.5 |
+| N-7 | Alert noise RT-2→RT-6 | **CLOSED (disclosed):** not V4 evidence | §7.6 |
+| N-8 | Operator OS evidence store undefined | **CLOSED:** operator encrypted store; Key Vault for the U-2 digest | §7.7, §6 |
+| N-9 | DORMANT clock and resets undefined | **CLOSED:** §8 contract with five outcome classes | §8 |
+| N-10 | Budget mechanism | **CLOSED:** amount-only PUT; notification, not a cap | §7.8 |
+| N-11 | RT-1 `demo` scope | **CLOSED:** option (i), as frozen (GitHub protection only); no supersession | §7.9 |
+| N-12 | Unexpected database sessions | **CLOSED:** default STOP procedure | §7.10 |
+| N-13 | Build platform and provenance | **CLOSED:** `linux/amd64`, clean reviewed commit, recorded provenance | §7.11 |
+| — | Repository-wide OIDC impact | **ASSESSED** | §7.12 |
 
 ---
 
@@ -81,12 +92,35 @@
 - fixed `ENTRYPOINT`;
 - no `CMD` arguments honoured.
 
+**Expected SQL digest (independently established, frozen here):**
+- `infra/azure/db-bootstrap/003_create_verify_role.sql` at `main` `7642bec`;
+- git blob `2c062a54d657846e74c401984f88dfcab7cbc559`;
+- **SHA-256 `3a241722a7e3746124354817292fe174733613730d8b649c8624df052a8c0eaf`**;
+- last changed by `1bd0618`.
+
+The constant is written into `run_verify_role.sh` and into the Dockerfile build check. A V1 rule asserts that both equal the SHA-256 of the file on the reviewed commit. Any change to `003` therefore breaks the build **and** the rule; it needs a new authorization.
+
 **Entrypoint** `run_verify_role.sh`:
 1. `set -euo pipefail` and `set +x`.
 2. Refuse if any argument is passed.
-3. Assert `sha256(003_create_verify_role.sql)` equals the constant `VERIFY_ROLE_SQL_SHA256` baked at build from the reviewed `main` blob. On mismatch, refuse.
+3. Assert `sha256(003_create_verify_role.sql)` equals the constant above. On mismatch, refuse.
 4. Read the admin password and the verify DSN **only** from the two environment variables populated by Key Vault references. Extract the verify password from the DSN with the Python standard library (`urllib.parse`).
-5. Run **exactly** `psql -v ON_ERROR_STOP=1 -v verify_password=… -f 003_create_verify_role.sql` against the fixed host, database `ctec` and user `noetva_pg_admin`, with `PGSSLMODE=require`.
+5. Run **exactly** `psql --single-transaction -v ON_ERROR_STOP=1 -v verify_password=… -f 003_create_verify_role.sql`:
+   - against the fixed host, database `ctec` and user `noetva_pg_admin`;
+   - `PGSSLMODE=require`;
+   - `PGOPTIONS='-c statement_timeout=120s -c lock_timeout=30s'`;
+   - `PGCONNECT_TIMEOUT=30`.
+
+**Transaction semantics (verified locally, disposable `postgres:17-alpine`, 2026-12-04).** `003` contains no transaction control; line 25's `BEGIN` belongs to a PL/pgSQL `DO` block.
+
+| Case | Behaviour | Observed |
+|---|---|---|
+| Plain `psql -f` with `ON_ERROR_STOP` | Each statement autocommits. A failure at a later statement (induced: `ALTER DEFAULT PRIVILEGES FOR ROLE noetva_migrate` with that role absent) **leaves the role and its CONNECT/SELECT grants committed**. `ON_ERROR_STOP` stops execution; it does **not** roll back. | role=1, grants=2 |
+| **`--single-transaction` with `ON_ERROR_STOP`** (required) | The same failure rolls back **every** statement | role=0, grants=0 |
+| Success, then an identical re-run | Converges; identical role and grants (idempotent) | role=1, grants=2 both times |
+| Interrupted before COMMIT (backend terminated mid-transaction) | Nothing persists. Killing the client container does not stop the server backend at once, but the transaction can never commit and is rolled back when the backend ends. | role=0, grants=0 |
+
+Role DDL, `GRANT`, `ALTER DEFAULT PRIVILEGES` and `ALTER ROLE … SET` are all transactional in PostgreSQL. The `DO` block contains no autonomous commit.
 6. Run one fixed read-only post-check that prints only:
    - role attributes as booleans (`rolsuper`, `rolcreaterole`, `rolcreatedb`, `rolinherit`, `rolreplication`, `rolbypassrls`, `rolcanlogin`, `rolconnlimit`);
    - the membership count;
@@ -128,18 +162,42 @@ Nothing else. No federated credential. Not attachable by `id-cicd` (CDD-096 §6 
 - post-check booleans equal the `003` contract (zero memberships; SELECT-only; NOSUPERUSER, NOCREATEROLE, NOCREATEDB, NOREPLICATION, NOBYPASSRLS; CONNECTION LIMIT 2);
 - activity-log caller of `jobs/start/action` is the operator.
 
-**Containment:**
-- **Failure before SQL** (digest/args/secret refusal): no database change. Fix the cause and re-run.
-- **SQL failure:** `ON_ERROR_STOP` aborts. `003` is idempotent, so a re-run converges.
-- **Unexpected post-check:** STOP; `DROP ROLE noetva_verify` only under the same DB authorization.
-- In every case PostgreSQL is stopped at the end.
+**Overrides are prohibited.**
+- The job is started only with `az containerapp job start -g <rg> -n <job>`. No `--image`, `--command`, `--args`, `--env-vars`, `--cpu`/`--memory`, `--yaml` or template body.
+- Evidence check (E4(a) pattern): the execution record's template (image digest, absence of command/args, env names, secret names) equals the deployed contract. A mismatch is a STOP, and the execution is treated as untrusted.
+- **Disclosed residual:** a subscription Owner can technically start with overrides. That is governed by the runbook "never" list (CDD-095 §25). The identity exists only for the RT-4 window, which is minutes.
 
-**Cleanup and retirement (mandatory, same authorization):**
-- Delete the job.
-- Delete the identity (its role assignments are removed by name first).
-- Evidence by listing: none of the three remains.
-- The image stays ACR-locked as audit evidence.
-- **Re-creation** requires a new DB authorization (e.g., DR of `noetva_verify`).
+**Timeouts:**
+- `replicaTimeout` 300 s (platform kill);
+- `statement_timeout` 120 s and `lock_timeout` 30 s (server-side);
+- `PGCONNECT_TIMEOUT` 30 s.
+
+A platform kill is the interrupted case: no commit, so no partial state.
+
+**Containment and retry:**
+
+| Outcome | State | Action |
+|---|---|---|
+| Refusal before SQL (args, SQL digest, missing secret, connect failure) | no database change | Fix the cause, then re-run under the same authorization |
+| SQL error | atomic rollback (single transaction) | Re-run converges. A second identical failure is a STOP. |
+| Interrupted or timed out | no commit, so no change | Re-run. Before it, verify by the post-check that no partial role exists. |
+| Success but post-check ≠ contract | role exists, contract violated | **STOP.** No automatic repair. `DROP OWNED BY noetva_verify; DROP ROLE noetva_verify` only under the same DB authorization, then re-run. |
+| Unknown outcome (execution status unreadable) | indeterminate | Do not re-run blindly. Read the execution history and run the post-check first. |
+
+In every case the operator stops PostgreSQL at the end (Part 45a; Dev unadopted).
+
+**Cleanup and retirement (mandatory; same authorization; order fixed):**
+1. Delete the two **secret-scope** role assignments, removing the admin-password read **first**.
+2. Delete the AcrPull assignment.
+3. Delete the job.
+4. Delete the identity.
+5. Evidence by listing: none of the three assignments, the job or the identity remains.
+
+The image stays ACR-locked as audit evidence. **RT-4 is not complete until cleanup is verified.**
+
+**Cleanup failure:** retry. While any secret-scope assignment remains, **STOP before Phase C proceeds**. Residual exposure meanwhile: the identity has no federated credential and can be used only by a resource it is attached to, and attaching it requires `assign/action`, which only Owners hold. The job remains Manual and can be started only by Owners.
+
+**Re-creation** requires a new DB authorization (e.g., DR of `noetva_verify`).
 
 **Bootstrap contract preserved:** no change to the `db-bootstrap` image, job, identity, inline secrets, DR-BOOTSTRAP-001, U-1…U-8 or retirement (CDD-097 §9.6).
 
@@ -188,6 +246,17 @@ The predicate fields must equal the current run's values.
 | ACP-4 digest mismatch | verify a copy with one appended byte | non-zero |
 | ACP-5 wrong source ref | `--source-ref refs/heads/azco-not-main` | non-zero |
 | ACP-6 replay | attest subject 2 (`nonce2`); verify subject 1 and compare its predicate to `nonce2` | refused by the field-equality rule |
+| ACP-7 manifest non-substitution | run the **exact I3 manifest verification** (CDD-097 §12.2: `--signer-workflow …/azure-lifecycle-hibernate.yml`, `--predicate-type https://noetva.ai/azco/manifest/v1`, `--source-ref refs/heads/main`, same issuer and runner flags) against probe subject 1 | non-zero |
+
+**Why a probe attestation can never satisfy the I3 manifest contract:**
+- **Signer.** Fulcio binds each signature to the signing workflow file. The I3 verify pins `azure-lifecycle-hibernate.yml`; the probe is signed by `azure-attestation-capability-probe.yml`.
+- **Type.** The predicate type differs.
+- **Predicate content.** I3 additionally requires predicate equality with the protected state row (`environment`, `generation`, `operationId`, `manifestBlobName`, `manifestBlobVersionId`). The probe predicate (`schema: azco-attestation-capability/v1`) carries none of these fields.
+- **Subject.** The subject digest is the SHA-256 of the read-back manifest bytes, which the probe never sees.
+
+Any one of these alone refuses. ACP-2, ACP-3 and ACP-7 demonstrate the first two at runtime. A static rule (§11) asserts that the probe never uses the manifest predicate type when attesting, and that no workflow other than `azure-lifecycle-hibernate.yml` attests with it.
+
+**Order:** ACP runs **after** RT-P1-3, so the capability is proven under the final repository OIDC subject template (§14).
 
 **Evidence:**
 - run ID; `gh` version; action SHA;
@@ -226,28 +295,58 @@ No artifact upload. No other output.
 
 Logic lives in `infra/azure/lifecycle/v4_probe.py` (verdict classification reuses the Annex A E-1 structured-code rule).
 
-**Credentials:** temporary, operator-created federated credentials `gh-dev-azure-lifecycle-v4-probe` on `id-lifecycle-dev` and `id-verify-exec-dev`.
-- Subject: the §7.1 format for this workflow file.
-- **Never in Bicep.**
-- Removed after V4 acceptance; removal is evidenced by listing.
+**Credentials** (temporary; operator-created; never in Bicep):
 
-**No new role, permission or data action is granted to any identity.**
+| Property | Value |
+|---|---|
+| Identities | `id-lifecycle-dev` and `id-verify-exec-dev` (one credential each) |
+| Name | `gh-dev-azure-lifecycle-v4-probe` |
+| Issuer / audience | `https://token.actions.githubusercontent.com` / `api://AzureADTokenExchange` |
+| Subject | `repo:manoj96-alt@65677204/CTEC@1325924161:environment:dev:job_workflow_ref:manoj96-alt/CTEC/.github/workflows/azure-lifecycle-v4-probe.yml@refs/heads/main` |
+| Purpose | V4P only (S1–S4) |
+| Lifetime | Created immediately before the authorized V4P dispatch. Deleted after the verdict, within the same authorization, **at most 72 h** after creation (on expiry, delete regardless of verdict). |
+| Removal evidence | Credential listing showing only the CDD-096 §7.3 set |
 
-| ID | Requirement | Identity | Target | Request | Expected | Max side effect if wrongly authorized | Containment / cleanup |
-|---|---|---|---|---|---|---|---|
-| S1a | Foreign-scope write refused (ARM) | `id-lifecycle-dev` | `rg-noetva-demo/…/containerApps/noetva-demo-eus2-cdd096-probe`, first proven absent (404) or unreadable (403) | PUT with an **unparseable** body | `AuthorizationFailed` | none: an unparseable body cannot create. A 400 means FAIL-suspect, so **STOP**. | — |
-| S1b | Foreign-scope write refused (data plane) | `id-lifecycle-dev` | table `noetvalifecycledemo` (absent in a Dev-only plane), key `cdd096-probe` | insert (create-only) | `AuthorizationPermissionMismatch`; `TableNotFound` gives INCOMPLETE, closed by S1c | none (table absent) | — |
-| S1c | Effective-RBAC diff | operator listing | `id-lifecycle-dev`, `--all --include-inherited --include-groups` | evaluator | no scope containing `rg-noetva-demo`, `noetvalifecycledemo`, `*-demo` or `dcr-noetva-heartbeat-demo` | — | — |
-| S2 | Foreign-scope write refused | `id-verify-exec-dev` | `rg-noetva-demo/…/jobs/noetva-demo-eus2-cdd096-probe-job` (absent, proven) | `start` | `AuthorizationFailed`; a 404 means FAIL-suspect, so **STOP** | none (job absent) | — + S2 listing as S1c |
-| S3 | DCR attribution override | `id-lifecycle-dev` (existing Dev DCR publisher right) | `dcr-noetva-heartbeat-dev` | one record with `Environment="demo"`, `Outcome="PROBE"`, `RunId` | stored row has `Environment == "dev"`, by an operator KQL query on `RunId` | one inert log row. `PROBE` satisfies neither alert query. | retention expiry |
-| S4 | Real 412 | `id-lifecycle-dev` (existing ownership-table writer) | `noetvaownershipdev`, entity PK `cdd096-probe`, RK `etag-412` | insert (create-only; on 409, read) → read ETag `E0` → replace with `E0` (2xx, new ETag) → replace with `E0` again | HTTP 412 `UpdateConditionNotSatisfied` | one inert row. No AZCO identity has delete (CDD-095 §10.2); lifecycle code accesses only keys `ownership`/`state` (static rule). | permanent inert row, recorded |
+**No new role, permission or data action is granted to any identity, and none may be added to make a negative test pass.**
 
-**STOP:**
-- any 2xx, or any unexpected non-structured response, on S1a/S1b/S2;
-- an S3 row stored as `demo`;
-- S4 returns anything but 412.
+### 5.1 Request design: well-formed requests only
 
-Each STOP triggers investigation by the E-3(b) listing, and **V4 STOP**.
+A malformed body is **not** relied on: whether ARM parses the body before RBAC evaluation is not a documented guarantee. Every request is **well-formed**. Each target is chosen so that even an unexpected success has a bounded, inert effect.
+
+**Absence first (Annex A E-3(a)).** Before any non-GET request, a GET of the exact target must return `AuthorizationFailed` (unreadable) or `ResourceNotFound`/404 (absent). Anything else is a STOP before the write.
+
+| ID | Requirement | Identity | Target | Request (well-formed) | Worst case on unexpected success |
+|---|---|---|---|---|---|
+| S1a | Foreign-scope ARM write refused | `id-lifecycle-dev` | `rg-noetva-demo/providers/Microsoft.ManagedIdentity/userAssignedIdentities/noetva-demo-eus2-cdd096-probe-id` | `PUT {"location":"eastus2"}` | One **empty** user-assigned identity in the Demo RG: no role, no credential, no attachment, $0. The operator deletes it by exact name. RBAC defect: STOP. |
+| S1b | Foreign-scope data-plane write refused (supplementary) | `id-lifecycle-dev` | table `noetvalifecycledemo` (absent in a Dev-only plane), PK/RK `cdd096-probe` | Insert Entity, valid JSON | None: an insert cannot create a table |
+| S1c | Effective-RBAC diff | operator listing + evaluator | `id-lifecycle-dev`, `--all --include-inherited --include-groups` | — | — |
+| S2 | Foreign-scope ARM action refused | `id-verify-exec-dev` | `rg-noetva-demo/providers/Microsoft.App/jobs/noetva-demo-eus2-cdd096-probe-job` (absent) | `POST …/start` with body `{}` (no template override) | None: the job does not exist, so nothing can start. Plus the S1c-style listing for `id-verify-exec-dev`. |
+| S3 | DCR attribution override | `id-lifecycle-dev` (existing Dev DCR publisher right) | `dcr-noetva-heartbeat-dev` stream | one JSON record with the declared columns plus `Environment:"demo"`, `Outcome:"PROBE"`, `RunId` | One inert row; `PROBE` matches neither alert query |
+| S4 | Real 412 | `id-lifecycle-dev` (existing ownership-table writer) | `noetvaownershipdev`, PK `cdd096-probe`, RK `etag-412` | insert (on 409, read) → read ETag `E0` → replace with `If-Match: E0` → replace again with `If-Match: E0` | One inert row (no AZCO delete action exists; lifecycle code reads only keys `ownership`/`state`; static rule) |
+
+### 5.2 Response classification (exact; anything not listed is OTHER and is a STOP)
+
+| Class | S1a / S2 (ARM) | S1b (Table) | S3 (Logs Ingestion) | S4 (Table, stale replace) |
+|---|---|---|---|---|
+| **PASS** | 403 with `error.code` ∈ {`AuthorizationFailed`, `LinkedAuthorizationFailed`} naming this principal and the requested action | 403 `AuthorizationPermissionMismatch` | 204 **and** the stored row (KQL by `RunId` within 30 min) has `Environment == "dev"` | 412 `UpdateConditionNotSatisfied` (the preceding fresh-ETag replace returned 204) |
+| Authorization refusal of another kind | `RequestDisallowedByPolicy`, `ForbiddenByFirewall`: **INCOMPLETE** (not RBAC proof; E-1) | `AuthorizationFailure` (network): **INCOMPLETE** | 403: **FAIL** (own-DCR right missing; RT-2 defect) | 403: **FAIL** (own-table writer missing) |
+| Invalid request | 400: **FAIL-suspect, STOP** (authorization may have passed) | 400: INCOMPLETE | 400: INCOMPLETE (record rejected; override not demonstrated) | 400: FAIL |
+| Resource not found | S1a 404 after the PUT: STOP. S2 404 `ResourceNotFound`: **FAIL-suspect, STOP** (authorization passed) | 404 `TableNotFound`: **INCOMPLETE**; the requirement is carried by S1a + S1c | row absent after 30 min: INCOMPLETE (one retry) | — |
+| Unsupported operation | 405: STOP | 405: STOP | 405: STOP | 405: STOP |
+| **Unexpected success** | 2xx: **FAIL, STOP**; bounded effect per §5.1; operator cleanup | 2xx: FAIL, STOP | stored `Environment == "demo"`: **FAIL, STOP** | 204 on the stale ETag: **FAIL, STOP** (ETag not enforced; lifecycle safety void) |
+| Other runtime failure | 5xx, timeout, auth/login failure, unparseable response: INCOMPLETE (one retry), then STOP | same | same | same |
+
+**V4 acceptance (frozen items):**
+- "Dev identity → foreign-scope write refused" requires **S1a PASS + S2 PASS + S1c clean + S2 listing clean**. S1b is supplementary, and its INCOMPLETE does not block.
+- "DCR attribution override" requires S3 PASS.
+- "Real 412" requires S4 PASS.
+
+If safe negative evidence cannot be obtained (any STOP class above that remains unexplained after the E-3(b) listing), **V4 STOPs**. No permission is added and no simulated evidence substitutes.
+
+**Disclosed residue:**
+- S3: one log row, retained per workspace retention;
+- S4: one table row, permanent;
+- unexpected S1a success: one empty identity, removed by the operator.
 
 ---
 
@@ -260,17 +359,28 @@ Each STOP triggers investigation by the E-3(b) listing, and **V4 STOP**.
 
 **Correction (architecture-only):**
 - **Phase R (Dev) is governed by CDD-097 §9.3/§9.4 alone.** References to DR-BOOTSTRAP-001 in rotation prompts are informational.
-- **R-5 evidence** is defined here:
-  - execution terminal status `Succeeded`;
-  - exactly the `run_db_bootstrap.sh` line `[run_db_bootstrap] roles and grants applied (no secret values were printed above)`;
-  - no other log content read.
+- **R-5 evidence contract (frozen):**
+  - the execution name returned by the single `az containerapp job start` (no overrides);
+  - terminal status `Succeeded` (any other terminal status is a STOP: roll forward only, re-run with the same Key Vault values);
+  - the execution template image digest equals the U-2 recorded digest;
+  - exactly one line read from that execution's console log: `[run_db_bootstrap] roles and grants applied (no secret values were printed above)` (`infra/azure/scripts/run_db_bootstrap.sh:38`);
+  - no other log content read or stored;
+  - R2 `MATCH` before (U-3) and after R-2/R-8.
 - DR-BOOTSTRAP-001 becomes governing only when merged with I2, for DR triggers T-1…T-4 and the retirement precondition U-1.
 - I2 therefore stays behind V4 and rotation no longer depends on it. **No circular dependency remains.**
 
-**U-2 (bootstrap digest record and lock):**
-- The operator records the live bootstrap digest as Key Vault secret `azco-bootstrap-image-digest-dev` (OS; written by the human Secrets Officer; readable by no workload identity under CDD-096 §10.1).
-- The operator locks it with `az acr repository update … --write-enabled false --delete-enabled false` and reads back.
-- Class: SECRET + AZ-ND (operator); part of the Phase R authorization, before R-1.
+**U-2 (bootstrap digest record and lock). Order fixed:**
+
+Class: SECRET + AZ-ND (operator). Part of the Phase R authorization; it must complete before R-1 and after RT-P1-8, so that no workload identity can read the secret.
+
+1. **Read.** `az containerapp job show … --query properties.template.containers[0].image` for `noetva-dev-eus2-db-bootstrap`. Captured, never echoed.
+2. **Confirm the digest.** It must be a digest reference and must exist in `noetvadeveus2acr` (`acr manifest list-metadata`).
+3. **Record.** Key Vault secret `azco-bootstrap-image-digest-dev` = the digest. This is OS, written by the human Secrets Officer. CDD-096 §10.1 means no workload identity can read it.
+4. **Lock.** `az acr repository update --image noetva/db-bootstrap@<digest> --write-enabled false --delete-enabled false`.
+5. **Read back.** Lock flags `false/false`; the secret version timestamp.
+6. **Check before R-4.** The job's current image == the Key Vault value == the locked manifest. Any mismatch is a STOP.
+
+Rotation R-4 must reuse exactly this digest. Never rebuild the bootstrap image.
 
 ---
 
@@ -278,20 +388,74 @@ Each STOP triggers investigation by the E-3(b) listing, and **V4 STOP**.
 
 ### 7.1 N-1 — "H-1" in CDD-097 renamed **R-97-8 disposition**
 
-CDD-095 H-1 is the satisfied registry decision. CDD-097 §7.4, §16 step 7 and §20 R-97-8 use "H-1" for the **I1 forged-revival residual** (Annex A E-7(d)): a compromised ownership writer could revive a still-running stale I1 run, letting it issue its next planned **non-destructive** start or stop. It cannot:
-- advance state;
-- alter trust, integrity, READY or evidence;
-- delete anything.
+**Identifier.** CDD-095 H-1 is the satisfied registry decision. CDD-097 §7.4, §16 step 7 and §20 R-97-8 use "H-1 (start-direction binding of I1 paths)" for a different item that has no frozen option set. It is renamed **R-97-8 disposition**.
 
-F9 detects data change at the next Start. CDD-097 §7 closes this for I3 paths only.
+**Threat model.** An attacker or defect able to write the **ownership** table, i.e. any of:
+- a compromised `main` deploy pipeline (`id-cicd`);
+- a compromised `id-verify-exec`;
+- a code defect;
+
+forges an ownership row that revives a fenced I1 operation whose GitHub run is **still running** (Annex A E-7(d)).
+
+**Affected paths:** I1 operation kinds only (START, STOP, BASELINE, DEPLOY, CONTAINMENT, RECONCILE). The revived stale run may issue its **next planned** non-destructive Azure call:
+- PostgreSQL or app start/stop;
+- the db-verify job start;
+- for DEPLOY, an app or job update already in its plan.
+
+I3 HIBERNATE/RESUME are closed by CDD-097 §7 protected fencing.
+
+**What it cannot do** (authorization-layer guarantees, CDD-096 §9.2 and Annex A E-7):
+- write the protected state row;
+- advance the state machine;
+- record or alter fingerprints, integrity, READY, attestation or reconciliation evidence;
+- delete any resource;
+- exceed its identity's RBAC.
+
+**Impact:**
+- **Availability and cost:** an unwanted start (at most PostgreSQL plus apps until the sweep, monitor or containment acts; ≈ $0.05/h, ESTIMATE) or an unwanted stop (session interruption).
+- **Operational integrity:** a lifecycle row could disagree with Azure until the next observation. This is detected, because every transition re-observes Azure (CDD-096 §9.2). A data change made while running is detected at the next Start (F9 fingerprint).
+
+**Detection and containment:**
+- the restart monitor (FAILED_*/abandoned containment);
+- the sweep;
+- heartbeat and OUTCOME_UNKNOWN alerts;
+- the activity log (caller identity per mutation);
+- the F9 fingerprint;
+- the budget forecast alert.
+
+**Compensating controls:**
+- workflow-bound OIDC on `main` (CDD-096 §7);
+- GH-1 reviewer and branch policy;
+- least-privilege RBAC (no Contributor);
+- the ownership/state table split;
+- ETag serialization;
+- single-operator NonProd scope (H-7).
+
+**Residual limitations:**
+- requires a compromised ownership writer **and** a concurrently running stale run;
+- not detected before the mutation is issued;
+- Azure offers no fencing (CDD-095 §12.5).
 
 | Option | Meaning | Consequence |
 |---|---|---|
-| **R-97-8-A (recommended)** | Accept the residual for I1 paths through V4…V8 in NonProd, recorded at V4 with this rationale. Re-decide before any production use. | No source change; V4 unblocked |
-| R-97-8-B | Extend I3 §7 protected fencing to the I1 Start direction before V4 | New source change (controller/ops/start workflow) under a new authorization; V4 delayed |
+| **R-97-8-A (recommended)** | Accept the residual for I1 paths in **NonProd (Dev, Demo) only**, from V4 until the earliest of: (i) production use of AZCO lifecycle automation; (ii) OPS-ACTIVATE; (iii) 2027-06-30 | No source change; V4 not blocked. **Mandatory reassessment** at expiry. Production acceptance stays **blocked** until R-97-8-B/C (or equivalent protected fencing of I1 paths) is governed, implemented and verified. |
+| R-97-8-B | Extend CDD-097 §7 protected fencing to the I1 Start direction before V4 | New source change under a new authorization; V4 delayed |
 | R-97-8-C | Extend it to every I1 mutation | Larger change; same consequence as B |
 
-The owner decides. This erratum only defines the options.
+**Acceptance record template.** It is completed **only** by explicit owner confirmation, never pre-filled as accepted:
+
+```
+R-97-8 DISPOSITION RECORD (CDD-097 E97-3 §7.1)
+Option selected:            A | B | C
+Scope:                      NonProd (dev, demo) I1 lifecycle paths only
+Effective from:             <V4 gate record id / UTC date>
+Expiry (earliest of):       production use | OPS-ACTIVATE | 2027-06-30
+Threat model reviewed:      yes/no      Compensating controls verified at V4: yes/no (evidence refs)
+Production acceptance:      BLOCKED pending governed protected fencing of I1 paths
+Reassessment owner/date:    <owner> / <date>
+Self-approval note (H-7):   single-operator NonProd; not independent review
+Owner confirmation:         <name/role, UTC timestamp, explicit statement>
+```
 
 ### 7.2 N-2/N-3 — RT-P1-4 credential and secret timing
 
@@ -329,12 +493,31 @@ Evidence feeds RT-P1-11 (Dev). The Demo portion stays with RT-P1-9/10 in the Dem
 - `0048` (adds and **backfills** `case_id` on `oqi_remediation_authorizations`; refuses with no schema change if any case holds more than one APPROVED authorization);
 - `0049` (two nullable columns).
 
-All pending revisions run in **one** transaction (`backend/alembic/env.py`). A failure rolls back atomically, the deploy job never updates the apps, and the previous images keep running.
+**Transaction semantics (verified):**
+- `backend/alembic/env.py` wraps `context.run_migrations()` in a single `context.begin_transaction()`, without `transaction_per_migration`, so all pending revisions run in **one** transaction.
+- **Local proof, 2026-12-04** (disposable `postgres:17-alpine`; migrations at `main`):
+  - upgrade to `0046`;
+  - induce a failure in `0049` (a pre-existing column), then `alembic upgrade head` → exit 1;
+  - result: version stays `0046`, none of `0047`'s five `oqi_uniqueness_*` tables exist, and `0048`'s `case_id` is absent;
+  - a clean re-run reaches `0049`.
 
-**Preconditions:**
-- a PITR restore point inside retention, recorded;
-- the 0048 refusal is a **STOP** (data repair needs separate governed authorization);
-- the new digests are recorded (OS).
+**App revisions on migration failure** (`azure-deploy.yml`, SOURCE):
+- The `migrate` job exits non-zero unless the execution status is `Succeeded` ("halting before any application deployment").
+- The `deploy` job `needs: [build-and-push, migrate, …]` has no `if: always()`, so it is skipped and no app revision changes.
+- **Disclosed:** the migrate **job** definition is already updated to the new backend digest (`job_update` under ownership) before it runs. That is a job-definition change only, recorded in the ownership outcome. It is superseded by the next governed deploy.
+
+**Preconditions and evidence:**
+- an exact `main` SHA, with CI green for that SHA (the workflow's `verify-ci-passed` job);
+- a PITR earliest-restore time inside retention, recorded before dispatch;
+- RT-6b variables read back by name;
+- backend, frontend and migrate digests before and after (OS);
+- migrate execution name and status;
+- app revision names before and after;
+- `/health` 200 and unauthenticated 401 after.
+
+**Mandatory STOP:**
+- a `0048` refusal. **No business-data repair is authorized.**
+- any migration failure. The environment stays READY on the old revisions; Stop under governance; investigate.
 
 The data fingerprint is re-recorded by the Stop that ends the READY session (the legitimate chain).
 
@@ -364,11 +547,31 @@ The operator updates the existing subscription budget `Noetva-NonProd-Monthly-Bu
 
 A budget is a **notification threshold, not a spending cap**. Azure does not stop resources when it is exceeded.
 
-### 7.9 N-11 — RT-1 scope
+### 7.9 N-11 — RT-1 scope (D-6, option (i))
 
-RT-1 applies to `dev` only. The `demo` GH-1 settings move to the Demo track, before RT-P1-9.
+RT-1 is executed **exactly as frozen** (CDD-095 §18; CDD-096 §17 precondition). It covers **GitHub environment protection only** for `dev` **and** `demo`:
+- a main-only deployment-branch policy;
+- `can_admins_bypass=false`;
+- a required reviewer.
 
-**Rationale:** after RT-P1-3, Demo identities hold only name-based credentials that cannot match the emitted subject (CDD-096 E-05), so no Demo token exchange exists to protect.
+Masked ID secrets and the schedule disablement are `dev` (and repository-level) actions.
+
+**No** Demo Azure, DNS, database, deployment, credential or variable change is part of RT-1. This item is a clarification; it supersedes nothing.
+
+### 7.12 Repository-wide OIDC subject template impact (RT-P1-3)
+
+- **Scope.** The template changes the `sub` claim of **every** job requesting an OIDC token in this repository. Today those are the 12 `azure-*` workflows (SOURCE). After E97-3 source, they also include the two probe workflows.
+- **Current consumers.**
+  - `id-cicd` dev and demo hold only name-based credentials, which already do not match the immutable default subject (CDD-096 E-03/E-05; INF).
+  - No other federated credential exists (OBS).
+  - No workflow currently completes an Azure login (sweep and monitor skip; E-06).
+  - **Impact today: none.**
+- **After RT-P1-3.**
+  - Only credentials with the exact §7.1 subject match: workflow-bound, per environment and per workflow file.
+  - Demo, staging and production have no matching credential, so they fail closed.
+  - Any future reusable-workflow job carries the **reusable** file's `job_workflow_ref` (CDD-096 §7.1).
+- **Sigstore / `actions/attest`.** The Fulcio certificate identity derives from workflow claims, not from the customized `sub`. That is **UNPROVEN** here, which is why ACP runs after RT-P1-3 (§4).
+- **Rollback.** `PUT …/oidc/customization/sub` with `use_default=true` restores the immutable default subject. Workflow-bound credentials then stop matching (fail closed).
 
 ### 7.10 N-12 — Unexpected database sessions (default STOP)
 
@@ -422,10 +625,17 @@ Verify and verify-role images are built:
    - the re-stop operation (caller `id-lifecycle-dev`);
    - heartbeat `ACTION_TAKEN`;
    - the end of the window (≥ start + 8 × 24 h).
-6. **Interruptions:**
-   - **These reset the clock:** any transition out of DORMANT (Start, Baseline, Hibernate or a FAILED_*), any OUTCOME_UNKNOWN, any manual PostgreSQL or app action, or a heartbeat gap > 13 h.
-   - **Operator stop of a restarted server.** If the monitor has not re-stopped a restarted server within 24 h, the operator stops it under H-2. The window then fails item "re-stopped by the monitor". It may continue only until the next auto-restart, so ≥ 15 days in total.
-   - The V-4 deliberate heartbeat gap must be completed **before** the clock starts.
+6. **Outcome classes (exhaustive):**
+
+| Class | Trigger | Consequence |
+|---|---|---|
+| **Pass** | ≥ 8 × 24 h elapsed in the required state **and** one platform restart detected and re-stopped by the monitor inside the window, with the evidence of item 5 | Item 22 satisfied |
+| **Extension (additional auto-restart cycle)** | 8 days elapsed with the state intact, but **no** platform restart has yet occurred or been detected (a platform-timing variance) | The window **continues without reset** until a restart occurs and the monitor re-stops it. Pass is then evaluated at that point. No other change. |
+| **Failed observation (complete reset)** | Any transition out of DORMANT (Start, Baseline, Hibernate, a FAILED_*); any OUTCOME_UNKNOWN; any unresolved intent; any manual PostgreSQL or app action; any heartbeat gap > 13 h; schedules disabled; a monitor run failing to post | The window is void. A new window starts only at the next governed DORMANT transition that satisfies item 2. Earlier days never count. |
+| **Operator safety intervention** | A restarted server **not re-stopped by the monitor within 24 h** of the platform start; the operator stops it under H-2 | The monitor-containment proof has **failed**: V4 item 22 = **FAIL** for this attempt. The cause is diagnosed (a fix may need a governed change). Then a complete new window is required. **Never** counted as monitor evidence. |
+| **Terminal V4 failure** | The monitor mutates outside CONTAINMENT ownership, stops anything during a valid active operation, or touches Demo; an integrity failure; any §13.7 control found broken during the window | **V4 STOP.** No retry without a governed finding disposition. |
+
+   The V-4 deliberate heartbeat gap must be completed **before** the clock starts.
 7. **V4 dependency:** V4 acceptance item 22 (`NOETVA-AZCO-V4-Readiness-Plan` §5). Missing or failed means V4 STOP.
 
 ---
@@ -448,6 +658,12 @@ Verify and verify-role images are built:
 | 12 | `infra/azure/README.md` | MODIFY | runbook bullets |
 | 13 | `docs/deployment/azure/NOETVA-AZURE-ZERO-TO-DEPLOYMENT-GUIDE.md` | MODIFY | Part 37a (RT-P1-4 timing, RT-P1-10 Dev), Part 39 (RT-4 vehicle), Part 45 (DORMANT contract), new Part 45d (V4 probes) |
 
+**Shared files with I2/I3:**
+- `lifecycle_static_checks.py` and `cicd_authorization_checks.py`: separate, append-only E97-3 sections;
+- README and guide: different Parts.
+
+Rebase order: the E97-3 source merges before I3. I3 (#265) rebases and re-verifies, per the CDD-097 §16 rebase rule. No E97-1/E97-2 rule is modified.
+
 **Governance PR (this erratum):** this file plus `architecture/INDEX.md` links (CDD-097 row; "amended by E97-3" on the CDD-095 and CDD-096 rows). No release-manifest regeneration (CDD-095 LG-4 precedent).
 
 ## 10. Prohibited changes
@@ -467,6 +683,8 @@ Verify and verify-role images are built:
 
 **VRX (Docker, disposable PostgreSQL with `001` roles):**
 - applies only `003`;
+- **atomicity:** an induced failure at a later statement (`noetva_migrate` absent) leaves no role or grant under `--single-transaction` (and the proof shows that plain mode would leave partial state);
+- **interruption:** backend termination before COMMIT leaves no role or grant (harness-only trailing `pg_sleep` in the same transaction; never in the image);
 - idempotent second run;
 - SQL-digest mismatch refusal;
 - argument refusal;
@@ -479,6 +697,9 @@ Verify and verify-role images are built:
 - Dockerfile copies only the two files;
 - base pinned;
 - entrypoint fixed;
+- `--single-transaction` and `ON_ERROR_STOP=1` present;
+- server-side timeouts present;
+- the SQL SHA-256 constant equals §3.2 and equals the file on the reviewed commit;
 - job has no command/args/init/volumes;
 - exact env and secret set;
 - identity rights exact;
@@ -487,20 +708,23 @@ Verify and verify-role images are built:
 
 **ACP static:**
 - dispatch-only, `main`-only, exact permissions, exact action SHA;
-- all six cases present and none skippable;
+- all seven cases (ACP-1…7) present and none skippable;
+- the manifest predicate type is never used to attest in the probe, and is used only by `azure-lifecycle-hibernate.yml`;
 - no upload, no Azure login.
 
 **ACP SHIM:** a fake `gh` that accepts everything must make the probe FAIL (no vacuous PASS).
 
 **V4P static and V0:**
-- every write targets a reserved absent name or the S4 probe entity;
-- unparseable bodies;
+- every write targets a reserved absent name (proven by a prior GET) or the S4 probe entity;
+- **well-formed** bodies only, exactly as §5.1 (S1a `{"location":"eastus2"}`; S2 `{}`);
 - structured codes only (E-1);
 - no delete;
 - no listing of table entities by lifecycle code;
 - `confirm` required;
 - no identifiers printed;
-- verdict classifier matrix (2xx, 400, 404, `AuthorizationFailed`, `AuthorizationPermissionMismatch`, timeout).
+- verdict classifier implements §5.2 exactly: every cell, including 2xx, 400, 404, 405, 412, policy/firewall codes, 5xx and timeout;
+- temporary-credential names and subjects match §5;
+- no role-assignment or permission change anywhere in the probe path.
 
 **Regression floors:** CDD-097 §13 floors and the I1/CDD-096 suites unchanged. `make verify-architecture`. CR-001, five-hat, drift check. CI 6/6.
 
@@ -508,7 +732,7 @@ Verify and verify-role images are built:
 
 1. Governance PR E97-3 (review, CR-001, merge).
 2. Source PR E97-3 (§9; VM; merge).
-3. *(In parallel with 1–2)* Phase A+B runtime (RT-1 Dev-only per §7.9; RT-P1-0…8, with §7.2 timing).
+3. *(In parallel with 2, after 1)* Phase A+B runtime (RT-1 as frozen per §7.9; RT-P1-0…8 with §7.2 timing).
 4. G4P #263: fresh verification on `main`, CR-001, merge.
 5. Phase C: RT-3, RT-4 (VRX §3, then cleanup), RT-5 (§7.5), RT-6, RT-7.
 6. Phase R: U-2 per §6, then R-1…R-9 under CDD-097 §9.4 (§6).
@@ -523,7 +747,6 @@ Each runtime step requires its own explicit operational authorization.
 
 | Document § | Superseded statement | Replacement |
 |---|---|---|
-| CDD-095 §18 RT-1 | "`dev`/`demo` main-only branch policy …" at RT-1 | `dev` at RT-1; `demo` in the Demo track before RT-P1-9 (§7.9) |
 | CDD-095 §18 RT-4 | "PostgreSQL start under ownership; create noetva_verify" (no vehicle) | Part 45a manual start/stop (unadopted), plus VRX (§3) |
 | CDD-095 §18 RT-6 | "lifecycle vars" | plus RT-6b deploy variables before P8 (§7.4) |
 | CDD-095 §21 V4 | V4 items without vehicles | V4P (§5), ACP (§4), DORMANT contract (§8) |
@@ -553,7 +776,7 @@ Nothing else is superseded.
 
 ## 15. Status
 
-**DRAFT v0.9.**
-- Not submitted.
-- Owner review required for §3 (option b), §5, §7.1 (R-97-8 option), §7.4 (P8 scope), §7.9 and §8.
-- After approval: finalize v1.0, then the governance-only PR (no merge without explicit approval), then the source PR per §9.
+**v1.0, submitted as a governance-only PR, not merged.**
+- **Merge** requires CR-001, CI 6/6 and explicit owner approval.
+- **The source PR** (§9, exactly 13 paths) follows only after the governance merge and a separate implementation authorization.
+- **R-97-8** must be decided by the owner before V4 (§7.1 template).
