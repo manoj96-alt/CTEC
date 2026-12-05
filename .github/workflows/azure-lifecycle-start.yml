@@ -80,7 +80,11 @@ jobs:
           source infra/azure/lifecycle/az_lifecycle_ops.sh
           evidence=$(verify_job_run "$ENV_NAME" "$RG")
           echo "$evidence" > "$RUNNER_TEMP/start-evidence.json"
-          echo "NOETVA_VERIFY_EXECUTION=$(lc_json "$evidence" "d['executionName']")" >> "$GITHUB_ENV"
+          # Assigned first so a failing lc_json fails this step (errexit does not apply to a
+          # command substitution inside echo's argument); an empty name is a failure too.
+          execution=$(lc_json "$evidence" "d['executionName']")
+          [ -n "$execution" ] || { echo "::error::the accepted verify evidence names no execution; refusing"; exit 1; }
+          echo "NOETVA_VERIFY_EXECUTION=$execution" >> "$GITHUB_ENV"
 
       - name: Azure login (environment lifecycle identity)
         uses: azure/login@v2
