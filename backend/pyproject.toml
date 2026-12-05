@@ -12,7 +12,10 @@ requires-python = ">=3.12"
 dependencies = [
   "alembic>=1.14,<2",
   "cryptography>=46,<47",
-  "fastapi>=0.115,<1",
+  # Exact pin (reproducibility): FastAPI >= 0.165 adds a built-in OpenTelemetry middleware whose
+  # positional get_logger() call breaks with opentelemetry-api 1.46.0 (TypeError on every request).
+  # 0.136.1 has no OpenTelemetry dependency. Lift only with a governed dependency-lock change.
+  "fastapi==0.136.1",
   "pydantic-settings>=2.7,<3",
   "PyJWT[crypto]>=2.13,<3",
   "psycopg[binary]>=3.2,<4",
