@@ -394,6 +394,65 @@ def check_workflow_permissions():
     check("[STATIC] L-06-deploy-not-in-lifecycle-concurrency-group", "lifecycle-" not in str(deploy.get("concurrency")), str(deploy.get("concurrency")))
 
 
+# ---- fail-closed step outputs (separately authorized I1 correction, fix/azco-i1-start-fail-closed) ----
+# A command substitution inside echo's argument is not subject to errexit: a failing helper
+# would write an empty value to $GITHUB_ENV / $GITHUB_OUTPUT and the step would "succeed".
+
+MASKED_STEP_OUTPUT = re.compile(r'^\s*echo\s+"[A-Za-z_][A-Za-z0-9_]*=\$\(.*>>\s*"\$GITHUB_(ENV|OUTPUT)"', re.MULTILINE)
+START_VERIFY_STEP = "STARTING_VERIFYING_DATA -- run db-verify"
+START_FIXED_LINES = (  # as they appear in the parsed run block (YAML indentation removed)
+    "execution=$(lc_json \"$evidence\" \"d['executionName']\")\n"
+    "[ -n \"$execution\" ] || { echo \"::error::the accepted verify evidence names no execution; refusing\"; exit 1; }\n"
+    "echo \"NOETVA_VERIFY_EXECUTION=$execution\" >> \"$GITHUB_ENV\"\n")
+START_MASKED_LINE = "echo \"NOETVA_VERIFY_EXECUTION=$(lc_json \"$evidence\" \"d['executionName']\")\" >> \"$GITHUB_ENV\"\n"
+
+
+def _masked_step_outputs(text: str) -> list[str]:
+    return [m.group(0).strip()[:60] for m in MASKED_STEP_OUTPUT.finditer(text)]
+
+
+def _start_verify_block(text: str) -> str:
+    import yaml
+    doc = yaml.safe_load(text)
+    return next(st["run"] for job in doc["jobs"].values() for st in job.get("steps", []) if START_VERIFY_STEP in str(st.get("name", "")))
+
+
+def _run_start_verify(block: str, evidence: str) -> tuple[int, str]:
+    """[SHIM] the REAL Start step block, with only verify_job_run stubbed (no Azure)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        env_file = Path(tmp) / "github_env"
+        env_file.write_text("")
+        stub = Path(tmp) / "stub.sh"
+        stub.write_text('verify_job_run() { printf "%s" "$FAKE_EVIDENCE"; }\n')
+        script = block.replace("source infra/azure/lifecycle/az_lifecycle_ops.sh", f'source "{OPS}"; source "{stub}"')
+        env = dict(os.environ, GITHUB_ENV=str(env_file), RUNNER_TEMP=tmp, FAKE_EVIDENCE=evidence, ENV_NAME="dev", RG="rg-noetva-dev",
+                   PYTHONDONTWRITEBYTECODE="1")
+        env.pop("GITHUB_ACTIONS", None)
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, timeout=120)
+        return proc.returncode, env_file.read_text()
+
+
+def check_start_step_outputs_fail_closed():
+    wfs = {wf.name: read(wf) for wf in LIFECYCLE_WORKFLOWS}
+    masked = [f"{n}: {m}" for n, t in wfs.items() for m in _masked_step_outputs(t)]
+    check("[STATIC] L-fail-closed-step-outputs", not masked, "; ".join(masked) or "every lifecycle step output is assigned before it is written")
+    block = _start_verify_block(wfs["azure-lifecycle-start.yml"])
+    defective = block.replace(START_FIXED_LINES, START_MASKED_LINE)
+    check("[STATIC] L-fail-closed-mutant-rejected", defective != block and bool(_masked_step_outputs(defective)),
+          "reintroducing the masked echo form is rejected by L-fail-closed-step-outputs" if defective != block else "stale anchor")
+    good = '{"status":"PASS","executionName":"noetva-dev-eus2-db-verify-x1"}'
+    bad = '{"status":"PASS"}'
+    rc_ok, env_ok = _run_start_verify(block, good)
+    check("[SHIM] L-start-verify-normal-path-unchanged", rc_ok == 0 and env_ok == "NOETVA_VERIFY_EXECUTION=noetva-dev-eus2-db-verify-x1\n",
+          f"rc={rc_ok} env={env_ok!r}")
+    rc_bad, env_bad = _run_start_verify(block, bad)
+    check("[SHIM] L-start-verify-missing-execution-fails-the-step", rc_bad != 0 and "NOETVA_VERIFY_EXECUTION" not in env_bad,
+          f"rc={rc_bad} env={env_bad!r}")
+    rc_def, env_def = _run_start_verify(defective, bad)
+    check("[SHIM] L-start-verify-defect-reproduces-on-the-masked-form", rc_def == 0 and env_def == "NOETVA_VERIFY_EXECUTION=\n",
+          f"masked form: rc={rc_def} env={env_def!r} (the defect this correction removes)")
+
+
 # ---- RBAC and policy shape ----------------------------------------------------
 
 def check_rbac_shape():
@@ -1232,7 +1291,7 @@ def check_v2_shim_integration():
         check("[SHIM] V2-all-scenarios-reported", len(found) == expected, f"{len(found)}/{expected} scenarios reported")
 
 
-ALL = [check_bicep_compiles, check_legacy_invariants, check_drift_corrections, check_triggers, check_mutation_confinement, check_mutation_failure_is_unknown, check_trusted_fingerprint_writers,
+ALL = [check_start_step_outputs_fail_closed, check_bicep_compiles, check_legacy_invariants, check_drift_corrections, check_triggers, check_mutation_confinement, check_mutation_failure_is_unknown, check_trusted_fingerprint_writers,
        check_job_start_confinement, check_authority_and_retirements, check_verify_credential_confinement, check_log_hygiene,
        check_workflow_permissions, check_rbac_shape, check_policy_shape, check_db_verify_contract, check_v2_shim_integration]
 
