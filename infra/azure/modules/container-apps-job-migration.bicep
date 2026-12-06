@@ -37,6 +37,9 @@ param keyVaultSecretRefs array = []
 @description('Plain (non-secret) environment variables')
 param envVars array = []
 
+@description('CDD-095 D-01 / AZCO-I2: workload profile this job runs on. Must name a profile declared on the Container Apps Environment (live parity: Consumption).')
+param workloadProfileName string = 'Consumption'
+
 var keyVaultSecrets = [for ref in keyVaultSecretRefs: {
   name: ref.name
   keyVaultUrl: ref.keyVaultUrl
@@ -107,6 +110,7 @@ resource migrationJob 'Microsoft.App/jobs@2024-03-01' = {
   }
   properties: {
     environmentId: environmentId
+    workloadProfileName: workloadProfileName
     configuration: {
       triggerType: 'Manual'
       replicaTimeout: 900

@@ -1373,6 +1373,136 @@ Same additive principle as Step 7 — keep the old origin present unless you hav
 
 **Idempotency:** Steps 1–4 (hostname add, certificate create, hostname bind) are safe to re-run — Azure recognizes an already-bound hostname/certificate and returns the existing state rather than erroring or duplicating. Steps 7/8/10 are `VERIFY BEFORE RE-RUN` — always read the current value back first, since a blind re-run of Step 7 without including the existing URI would silently drop it.
 
+## 27.1R — Reconciliation contract (CDD-095 AZCO-I2)
+
+**Status:** SOURCE. Every Azure, DNS, certificate, Entra and image action below is **RUNTIME-UNPROVEN** and needs its own authorization (CDD-095 §18). Steps 1–10 above are the CDD-077 R12 evidence that CDD-095 §15.1 cites. This section reconciles them with recreating the application tier through `infra/azure/app-tier-resume.bicep`.
+
+### Stable endpoints (G-1; fixed in source)
+
+| Environment | Frontend | Backend | Live binding (read-only, 2026-12-03) |
+|---|---|---|---|
+| Dev | `app.noetva.ai` | `api-dev.noetva.ai` | frontend `SniEnabled`; backend default FQDN only |
+| Demo | `demo.noetva.ai` | `api-demo.noetva.ai` | frontend `SniEnabled`; backend default FQDN only |
+
+- `api.noetva.ai` is reserved for production. No AZCO artifact may name it, and static checks refuse it.
+- The hostnames are constants inside `app-tier-resume.bicep`; only the binding stage is an input.
+- `main.parameters.json` records the same names (`frontendHostname`, `backendHostname`, `customDomainCertificateName`) as PUBLIC-SAFE values.
+
+### Frontend → backend connectivity (source contract)
+
+- The browser calls the backend at `NEXT_PUBLIC_CTEC_API_ORIGIN`:
+  - `frontend/lib/auth/config.ts`;
+  - `frontend/lib/ontology-studio/api-client.ts`;
+  - `frontend/app/administration/page.tsx`.
+- The value is **baked in at build time** (`frontend/Dockerfile` `ARG`). `azure-deploy.yml` passes it from the GitHub variable `NOETVA_BACKEND_ORIGIN`.
+- An image built against a default `*.azurecontainerapps.io` backend FQDN (Part 27) breaks once Resume creates a new managed environment, because the default domain changes.
+- The backend accepts the browser only if `CTEC_CORS_ORIGINS` contains the frontend origin. `app-tier-resume.bicep` refuses any CORS list that lacks `https://<stable frontend>`, contains `*`, or contains a non-`https` origin.
+
+**Required later actions (I2-RT; each separately authorized; RUNTIME-UNPROVEN):**
+1. GH: set `NOETVA_BACKEND_ORIGIN=https://api-<env>.noetva.ai` for the environment.
+2. DNS (operator, Cloudflare, DNS-only): create `CNAME api-<env> -> <backend default FQDN>` and `TXT asuid.api-<env> -> <customDomainVerificationId>`. Created once; afterwards the TXT record is protected (CDD-095 §15).
+3. AZ: `hostname add` → managed certificate (CNAME validation) → `SniEnabled` bind for `api-<env>.noetva.ai` (Steps 3–4 pattern).
+4. **One** frontend rebuild per environment with the stable backend origin (G-1), then deploy. The bundle scan must show the stable origin and no `*.azurecontainerapps.io` backend origin (V3/V4-I2). Every later Resume reuses the recorded digest and never rebuilds.
+5. ENTRA (G-8, after V6 only): remove the stale default-FQDN CORS origin and SPA redirect URIs, list-preserving (Steps 7 and 10 principle).
+
+No frontend or backend source changes; no production image is built or pushed by I2-SRC.
+
+### Dependencies of a recreated tier
+
+| Dependency | Survives deletion? | At Resume | Never |
+|---|---|---|---|
+| CNAME `app`/`demo`/`api-<env>` | Removed during hibernation (H-5, NXDOMAIN) | Operator re-creates them, DNS-only, after the apps exist (DNS-2; §15.1 step 3) | Proxied (orange cloud); an API token |
+| TXT `asuid.*` | Yes (protected) | Byte-compared; live `customDomainVerificationId` == manifest == TXT (§15.1 step 2) | Edited by AZCO |
+| Managed certificate | **No**: it is a child of the managed environment | Re-issued per hostname on the recreated environment (step 6), max 2 attempts | Referenced by an old certificate resource ID |
+| Hostname binding | No | `None` → `Disabled` (step 5) → `SniEnabled` (step 7) | Bound before DNS resolves |
+| CORS (`CTEC_CORS_ORIGINS`) | Recorded in the protected recreation record | Passed unchanged; must contain the stable frontend origin | Wildcard |
+| Entra SPA redirect URIs and logout URL | Yes (tenant objects) | Stable-domain URIs must already be registered (Steps 7–8) | Changed during Resume (G-8) |
+| OIDC issuer, audience, JWKS | Recorded (OS) | Passed unchanged | Committed to the repository |
+| Role assignments on the apps and jobs | **No** (resource-scoped) | **CDD-096 §12** operator checkpoint (below) | Re-created by `app-tier-resume.bicep` or the hibernation identity |
+| Image digests | Yes, only if ACR-locked (§14.4) | Same digest per app and per job | Tags, `latest`, inferred digests |
+
+### `app-tier-resume.bicep` — what it is and is not
+
+**Scope.** RG scope; `environmentName` ∈ {`dev`, `demo`}; `location` = `eastus2`. It must be deployed into `rg-noetva-<env>`; any other resource group is refused.
+
+**Creates (EPHEMERAL, CDD-095 §9):**
+- `…-cae` (Consumption workload profile, the same VNet/subnet, Log Analytics destination, diagnostic setting);
+- `…-backend`;
+- `…-frontend`;
+- `…-migrate`;
+- in Demo, `…-golden-restore`.
+
+**Never contains:**
+- PostgreSQL, network, Key Vault, ACR or identity resources;
+- an admin or secure parameter;
+- a role assignment, role definition or federated credential;
+- `db-verify` (recreated by `db-verify-deploy.bicep` with its own identity) or `db-bootstrap` (G-4, `DR-BOOTSTRAP-001.md`);
+- a managed certificate, default FQDN, static IP or mutable tag.
+
+**Identity attachments, by resource ID only:**
+- `id-backend` → backend and golden-restore;
+- `id-frontend` → frontend;
+- `id-migration` → migrate.
+
+**Key Vault references, unchanged (CDD-096 §10.1):**
+- backend: `ctec-database-url`, `ctec-runtime-handoff-key`;
+- migrate: `ctec-migration-database-url` (Container Apps secret name `ctec-database-url`);
+- golden-restore: `ctec-database-url`.
+
+**Inputs** (from the protected recreation record; never committed):
+- one digest per workload: `backendImageDigest`, `frontendImageDigest`, `migrateImageDigest`, `goldenRestoreImageDigest` (Demo only). The migrate digest is **not** assumed equal to the backend digest; live Dev and Demo already differ.
+- the OIDC values, `corsOrigins`;
+- `frontendCustomDomainBinding` / `backendCustomDomainBinding` ∈ {`None`, `Disabled`, `SniEnabled`}, with the certificate **name** on the recreated environment exactly when `SniEnabled`.
+
+**Fail-closed.** A wrong resource group, a malformed digest, a Demo digest missing (or a Dev digest present) for golden-restore, a bad CORS list or an inconsistent binding stops the deployment through ARM `fail()` before any resource is created.
+
+**§15.1 mapping:**
+- step 1: `None`/`None`;
+- step 5: `Disabled`;
+- step 7: `SniEnabled`;
+- V4-I2 parity on Dev today: frontend `SniEnabled` with `mc-rg-noetva-dev-app-noetva-ai-1184`; backend `None` until `api-dev` is bound.
+
+### Intentional differences from the observed configuration (I2-A01)
+
+| Item | Observed (Dev/Demo) | Recreated | Authority |
+|---|---|---|---|
+| Managed certificate | existing certificate on the old environment | new certificate on the recreated environment; bound by name | CDD-095 §15.1 step 6 |
+| Default FQDNs / static IP | environment-generated | new values; nothing depends on the old ones | G-1, I2-A02 |
+| Revision names | Dev frontend uses manual suffix `wowi4b1r3`; others auto | auto-generated (`revisionSuffix` not set) | D-08. The `azco-<generation>` suffix needs a module parameter that §19.2/§19.3 do not authorize: **governance gap, reported** |
+| `db-verify` job | not yet deployed | not part of this template | CDD-095 I1 (`db-verify-deploy.bicep`) |
+| `db-bootstrap` job | present | **never** recreated | G-4 |
+| Role assignments on apps/jobs | present (CDD-096 runtime pending) | not created | CDD-096 §12, §19 |
+| Diagnostic setting | `allLogs` on; platform also reports `audit` off and one metrics entry | `allLogs` on | platform normalization; V4-I2 what-if must confirm |
+| `ephemeralStorage` | `2Gi` reported on apps | not set (platform default for 0.5 CPU) | platform default; V4-I2 what-if must confirm |
+
+Everything else equals live:
+- environment: workload profile, VNet/subnet, `internal: false`, zone redundancy, mTLS off;
+- apps: ingress (external, ports 8000/3000, `auto`, no insecure), replicas 0/1, CPU 0.5 / 1 GiB, probes, single revision mode, registry identity, tags;
+- jobs: Manual trigger, timeout 900 s, retries 0, parallelism 1, commands.
+
+### CDD-096 §12 checkpoint (binding on Resume / I3)
+
+Recreating apps and jobs deletes their resource-scoped role assignments: CI/CD R-APP, R-JOB, R-START and C-*, plus the verify-executor start role on `db-verify`.
+- I2 re-creates **none** of them.
+- Resume (I3) stops at an operator checkpoint after the app tier exists.
+- The operator re-applies exactly the assignments declared by `cicd-authorization-main.bicep` and the CDD-095 Bicep for that environment, then runs the CDD-096 §11 probe set. READY is reached only after that.
+- The hibernation identity never holds role-assignment rights.
+
+### Runtime prerequisites (none executed by I2-SRC)
+
+- **ACR locks** (CDD-095 §14.4): every recorded digest locked (`--write-enabled false --delete-enabled false`) before `HIBERNATE_MANIFEST_VERIFIED`. On 2026-12-03, the digests used by every app and job in both registries were **unlocked** (read-only observation).
+- **V4-I2** (I2-RT-DEV):
+  - `api-dev` certificate and HTTPS;
+  - the single frontend rebuild with a bundle scan;
+  - `az deployment group what-if -g rg-noetva-dev -f infra/azure/app-tier-resume.bicep …` against live shows no changes, apart from the platform-normalization items above, which are recorded.
+- **Manual Cloudflare checkpoint** (G-2/H-6) preserved: workflows publish the required records; the operator creates them; automation verifies them against the authoritative nameservers.
+- **RUNTIME-UNPROVEN until separately verified:**
+  - actual Azure recreation;
+  - managed certificate issuance;
+  - DNS propagation;
+  - role-assignment restoration;
+  - application connectivity through the stable domains.
+
 ---
 
 # PART 28 — Database bootstrap
@@ -2106,6 +2236,58 @@ Order: **frontend, then backend, then PostgreSQL**. Confirm `Stopped` for all th
 - a manual start/stop of an adopted environment makes the lifecycle row disagree with Azure. The Start fingerprint and the monitor will then refuse, or contain, and the environment needs Reconcile.
 
 ---
+
+# PART 45b — Deep hibernation (Hibernate) and governed Resume (CDD-097 AZCO-I3)
+
+**Status: SOURCE only.** Nothing here has run against Azure. Hibernate/Resume become usable for an environment only after its separately authorized I3-RT steps (hibernation identity, lifecycle inventory reads, manifest storage, heartbeat alert, ACR locks, G-4 retirement) and the V5/V6 gates. Until then an environment stays DORMANT (Part 43).
+
+**What Hibernate deletes, and what it never touches.** Only the ephemeral application tier of one environment: `…-frontend`, `…-backend`, the `…-migrate`, `…-db-verify` (and Demo `…-golden-restore`) jobs, the managed environment `…-cae` and its managed certificates. Everything PERMANENT stays: the resource group, PostgreSQL (stopped), VNet and subnets, private DNS, Key Vault and its secrets, ACR and its images, identities, role assignments, Log Analytics, alerts, the alert-processing rule, the budget.
+
+**Before the first Hibernate of an environment (G-4 ordering).** The bootstrap job must be retired first (CDD-097 §9.6, a separately authorized operator action, Dev before Demo); Hibernate refuses with `BOOTSTRAP_JOB_PRESENT` otherwise. Demo: never during a fundraising window (H-13) — set it with `Hibernate…` `action=fundraising-window` (`confirm=FUNDRAISING-demo`); Hibernate refuses while it is active. Plan at least 2 h of lead time before a Demo Resume.
+
+**Hibernate (from DORMANT), step by step:**
+1. `Hibernate Noetva Environment` `action=begin`. It acquires HIBERNATE ownership (24 h deadline), checks E-1/E-11 (trusted fingerprint, no integrity failure), captures the manifest once for the new generation (including the E-10 permanent-inventory digests), writes it to the immutable container, reads it back independently, attests it, verifies the attestation, locks every referenced image digest, records the live CNAME TTL and **stops at `HIBERNATE_AWAITING_DNS_DETACH`** (checkpoint; ownership stays held).
+2. Operator: delete the two application CNAME records in Cloudflare (DNS-only; never touch `asuid.*`, the apex, `www` or MX).
+3. `DNS Gate Noetva Environment` `mode=detach`. It proves absence on both Cloudflare nameservers and unchanged `asuid.*` records, then starts the DNS-1 drain (`max(TTL, 300 s) + 600 s`; never shortened).
+4. After the drain: `Hibernate…` `action=delete`, `operation_id`, `confirm=HIBERNATE-<env>-g<generation>` (the environment reviewer approves the run). It disables the migration alert, deletes the apps, jobs, certificates and finally the managed environment, each as one guarded unit, proves every target absent and records **HIBERNATED**. PostgreSQL stays stopped; the restart monitor keeps watching it.
+
+**Resume (from HIBERNATED) — operator-gated, never unattended:**
+1. `Resume Noetva Environment` `action=begin`. It acquires RESUME ownership, reads back and verifies the manifest and its attestation, **recomputes the E-10 inventory and checks every digest is still locked (any difference: STOP before anything is deployed)**, recreates the managed environment and the application tier with PostgreSQL still stopped, reconciles every workload against the approved revision, and **stops at `RESUME_AWAITING_ACCESS_RESTORATION`**.
+2. Operator (Owner, inside the 24 h deadline): first record the §4.7 operator evidence for the resource groups outside the environment (README, "Operator evidence"); then deploy `db-verify-deploy.bicep` with `NOETVA_VERIFY_IMAGE`; re-apply `cicd-authorization-main.bicep` for this environment only (each what-if must show only the expected creates; anything else: STOP); run the CDD-096 probe for this environment.
+3. `Resume…` `action=continue-access`, `confirm=CONTINUE-RESUME-<env>-g<generation>`, `probe_run_id=<probe run>`. Machine verification: the exact assignment set at every ephemeral scope, the probe run bound to this environment (deployments API and log) with an acceptable verdict, and the verify executor's read of db-verify. Then **`RESUME_AWAITING_DNS_ATTACH`**: the run prints the exact CNAME targets.
+4. Operator: create exactly those CNAMEs (DNS-only). Run `DNS Gate…` `mode=attach` (verifies both nameservers and 1.1.1.1/8.8.8.8/9.9.9.9 plus the attestation), wait the negative TTL + 120 s, run the attach gate again.
+5. `Resume…` `action=bind` (if a certificate failed earlier: `retry_certificate=frontend|backend`, at most two attempts each). Hostnames, managed certificates, SNI binding; apps stopped; PostgreSQL started; the PostgreSQL configuration check (P-7); db-verify must equal the trusted fingerprint; apps started; the migration alert restored; HTTPS/health/401 checks; **`RESUME_AWAITING_AUTH_ATTESTATION`**.
+6. Operator: a real authenticated browser session, then `Attest Noetva Environment Authentication` with the operation ID. Only then READY.
+
+**Durations (planning, not guarantees):** Hibernate begin ~10-20 min; the DNS drain ≥ 15 min (longer with a higher TTL); deletion ~15-30 min. Resume begin ~15-30 min; access restoration ~30 min of operator work; DNS attach + negative TTL ≥ 30 min; bind (certificates) up to ~60 min. The whole Resume must finish inside the 24 h deadline.
+
+**Recovery window (CDD-097 §9.3).** Database role/grant recovery and credential rotation (DR-BOOTSTRAP-001) run only while the environment waits at `START_AWAITING_AUTH_ATTESTATION` or `RESUME_AWAITING_AUTH_ATTESTATION`: ownership held, PostgreSQL Ready, the managed environment present, data integrity already verified. Attest afterwards; a passed deadline leads to containment and a retry re-enters the window.
+
+**Failure playbooks:**
+
+| Symptom | Meaning | Action |
+|---|---|---|
+| `BOOTSTRAP_JOB_PRESENT` | G-4 retirement not done | Retire first (CDD-097 §9.6), then retry. |
+| `E10-…` at Hibernate | The permanent inventory is missing, unreadable, unclassified or incomplete | Nothing was deleted. Find the drift (V5 evidence), fix it under its own authorization, retry. |
+| `E10-RECOMPUTE-MISMATCH` or an unlocked digest at Resume | A permanent resource changed while hibernated | Nothing was deployed (`FAILED_RESUME`, contained). Investigate before any retry. |
+| `E10-KV-VALUE-PRESENT` | The Key Vault API returned a value | STOP. Never substitute a broader permission. Report it. |
+| `PG_CONFIG_MISMATCH` / `PG_CONFIG_UNREADABLE` | A governed PostgreSQL parameter differs or cannot be read | `FAILED_RESUME`, apps stay stopped, PostgreSQL stopped. Restore the declared value under its own authorization, retry. |
+| `ATTESTATION_UNAVAILABLE` / `ATTESTATION_MISMATCH` / `MANIFEST_DIGEST_MISMATCH` | The manifest cannot be trusted | STOP. No waiver exists. |
+| Fingerprint mismatch at `RESUME_VERIFYING` | Integrity failure (Part 39a) | `FAILED_RESUME`; the trusted fingerprint is kept; governed reconciliation only. |
+| `DEADLINE_EXCEEDED` alert | A checkpoint waited past 24 h | The monitor contains (apps and PostgreSQL stopped). Retry from the `FAILED_*` state. |
+| OUTCOME_UNKNOWN (an interrupted mutation) | The outcome must be established, never assumed | `Hibernate…`/`Resume…` `action=reconcile-mutation`, `confirm=RECONCILE-<env>`. Nothing is re-issued. |
+| Abort before deletion | Operator decision | `action=abort` (`ABORT-HIBERNATE-<env>-g<g>`), re-attach CNAMEs, then retry or `action=abandon` (only with live proof nothing was deleted). |
+
+---
+
+# PART 45c — Operational CLI interface contract (CDD-097 §11; implemented in CLI-SRC)
+
+This is the contract the operator CLI (`start-dev.sh`, `start-demo.sh`, `stop-all.sh`; CLI-SRC, a later phase) relies on. The workflows implement their side in I3.
+
+- **Correlation, never "latest run".** Each dispatchable workflow (start, stop, status, hibernate, resume, dns-gate) accepts an optional `correlation_id` (lowercase UUIDv4, validated before any login) and sets `run-name: "<stem> <environment> <correlation_id|manual>"`. The CLI binds exactly one run whose title equals the expected run name on that workflow path, `main`, `workflow_dispatch`, created at most 5 s before dispatch: none within 120 s → `RUN_NOT_IDENTIFIED`; more than one → `RUN_AMBIGUOUS`; never a re-dispatch.
+- **Status.** `azure-lifecycle-status.yml` prints exactly one `AZCO-STATUS-V1 <compact JSON>` line per environment, validated against `infra/azure/lifecycle/status_schema_v1.json` (`azco-status/v1`, closed object): `schema`, `environment`, `correlationId`, `runId`, `runAttempt`, `observedAt`, `state`, `operationId`, `operationKind`, `operationStep`, `generation`, `ownership{held, kind, condition, pendingIntent, protectedIntent, deadlineAt}`, `checkpoint{name, nextAction, deadlineAt}|null`, `fundraisingWindowUntil`, `rowReadOk`. `nextAction` is a fixed enum: `ATTEST_AUTHENTICATED_BROWSER_SESSION`, `DELETE_APPLICATION_CNAMES_THEN_RUN_DNS_GATE`, `CREATE_APPLICATION_CNAMES_THEN_RUN_DNS_GATE`, `RESTORE_ACCESS_THEN_CONTINUE_RESUME`.
+- **Rejections** (`STATUS_INVALID`, exit 1, no dispatch): a missing or duplicate line, malformed JSON, a schema violation or unknown field, another environment, a correlation/run mismatch, `observedAt` older than 15 min or more than 2 min ahead, an unknown state, any contradiction (checkpoint vs state, null generation in an I3 state, null operation in a non-steady state, `held` vs `kind`, an intent without a condition), `rowReadOk=false`.
+- **Exit codes:** 0 target reached, 1 failure/refusal, 2 partial, 3 human checkpoint, 4 watch timeout, 130 interrupted. The CLI never cancels a run, never attests, and describes Resume as operator-gated.
 
 # PART 46 — Backup
 

@@ -182,6 +182,12 @@ jobs:
           set -euo pipefail
           source infra/azure/lifecycle/az_lifecycle_ops.sh
           [ "$CONFIRM" = "RECONCILE-${ENV_NAME}" ] || { echo "::error::confirm must be RECONCILE-${ENV_NAME}"; exit 1; }
+          # AZCO-I3 (CDD-097 s.7.3): an I3 intent (protected intent, i3_* kind, or any
+          # Hibernate/Resume state) is reconciled by its own workflow, which can read the
+          # target and re-fence the protected state row.
+          if i3_reconcile_is_i3 "$ENV_NAME"; then
+            echo "::error::an AZCO-I3 intent is pending: run Hibernate or Resume with action=reconcile-mutation"; exit 1
+          fi
           lifecycle_reconcile_pending "$ENV_NAME" "$RG"
 
       - name: release-abandoned -- release an abandoned ownership on a steady environment (no resource is changed)

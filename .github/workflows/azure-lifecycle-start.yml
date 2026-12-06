@@ -9,6 +9,8 @@ name: Start Noetva Environment
 # fingerprint is kept, Start/Baseline/READY are refused, and only a separately
 # authorized governed reconciliation can resolve it.
 # Never runs migrations, seeders, bootstrap or golden restore.
+run-name: "azure-lifecycle-start ${{ inputs.environment }} ${{ inputs.correlation_id || 'manual' }}"
+
 on:
   workflow_dispatch:
     inputs:
@@ -17,6 +19,11 @@ on:
         required: true
         type: choice
         options: [dev, demo]
+      correlation_id:
+        description: "Optional UUIDv4 correlation ID (operator CLI, CDD-097 s.11.2)"
+        required: false
+        type: string
+        default: ""
 
 concurrency:
   group: lifecycle-${{ inputs.environment }}
@@ -44,6 +51,14 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Validate correlation ID (CDD-097 s.11.2; before any login)
+        env:
+          CORRELATION_ID: ${{ inputs.correlation_id }}
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_validate_correlation "${CORRELATION_ID:-}"
 
       - name: Azure login (environment lifecycle identity)
         uses: azure/login@v2

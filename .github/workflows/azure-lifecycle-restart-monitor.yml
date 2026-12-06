@@ -79,6 +79,14 @@ jobs:
             echo "::error::OUTCOME_UNKNOWN for more than 2 h: run RECONCILE_MUTATION"; exit 1
           fi
           held=$(lc_json "$own" "d['held']")
+          # AZCO-I3 (CDD-097 s.10.1): a Hibernate/Resume past its 24 h deadline with no
+          # workflow running is reported (alert) and then contained like any abandoned
+          # operation; a continuation is refused after the deadline regardless.
+          deadline=$(lc_cli checkpoint-deadline --environment "$ENV_NAME" --current-row-json "$row" --ownership-row-json "$ownrow")
+          if [ "$(lc_json "$deadline" "d['exceeded']")" = "True" ]; then
+            heartbeat_post DEADLINE_EXCEEDED "$pg" "$state" "$condition" || true
+            echo "::error::$state passed its operation deadline: containment follows when permitted"
+          fi
           # F5: abandoned operations. Containment applies ONLY to a non-steady
           # Start/Baseline/failed state; a READY/IN_USE environment is never
           # stopped because an operation (e.g. a deployment) was abandoned, and an
@@ -101,6 +109,8 @@ jobs:
                 heartbeat_post REFUSED "$pg" "$state" "$condition" || true
                 echo "::error::abandoned $state operation could not be contained (its run is not proven completed, or an intent is unresolved)"; exit 1
               fi
+              # A takeover of an I3 operation re-fences the protected state row (CDD-097 s.7.2).
+              if [ "$(lc_json "$deadline" "d['i3']")" = "True" ]; then i3_fence_write "$ENV_NAME" || exit 1; fi
               lifecycle_contain "$ENV_NAME" "$RG" || exit 1
               lifecycle_fail_current_operation "$ENV_NAME" "operation deadline passed; contained by restart monitor"
               lifecycle_metadata "$ENV_NAME" --pg-restopped --pg-monitor-state ""

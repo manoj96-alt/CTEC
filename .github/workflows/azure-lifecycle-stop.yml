@@ -19,6 +19,8 @@ name: Stop Noetva Environment
 # and only when the state/ownership journal is consistent, no mutation is
 # unresolved (otherwise Reconcile first), and the previous Stop's run is
 # proven completed and settled. Already-stopped resources are not touched.
+run-name: "azure-lifecycle-stop ${{ inputs.environment }} ${{ inputs.correlation_id || 'manual' }}"
+
 on:
   workflow_dispatch:
     inputs:
@@ -34,6 +36,11 @@ on:
         default: false
       confirm:
         description: "For recovery only: RECOVER-STOP-<environment>"
+        required: false
+        type: string
+        default: ""
+      correlation_id:
+        description: "Optional UUIDv4 correlation ID (operator CLI, CDD-097 s.11.2)"
         required: false
         type: string
         default: ""
@@ -75,6 +82,14 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Validate correlation ID (CDD-097 s.11.2; before any login)
+        env:
+          CORRELATION_ID: ${{ inputs.correlation_id }}
+        run: |
+          set -euo pipefail
+          source infra/azure/lifecycle/az_lifecycle_ops.sh
+          i3_validate_correlation "${CORRELATION_ID:-}"
 
       - name: Azure login (environment lifecycle identity)
         uses: azure/login@v2

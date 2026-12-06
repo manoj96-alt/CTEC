@@ -1,0 +1,161 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://noetva.ai/azco/manifest/v1",
+  "title": "Noetva AZCO recovery manifest (CDD-095 s.14; CDD-097 s.8)",
+  "description": "Schema only (PUBLIC-SAFE). Instances are OPERATIONALLY-SENSITIVE, capture-once per generation, stored only in the immutable container manifests-<env>, read back by id-lifecycle and attested. No property can hold a secret value. Validated by manifest.py with a strict subset validator (type, const, enum, pattern, required, properties, additionalProperties:false, items, minimum, maximum, minItems, maxItems).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "environment", "generation", "operationId", "capturedAt", "capturedByRunId", "subscriptionIdSha256",
+               "images", "identities", "backend", "scale", "secretRefs", "customDomains", "customDomainVerificationId",
+               "migrationAlert", "acrLocks", "accessRestoration", "persistentInventory", "trustedFingerprint",
+               "dbVerifyContractSha256", "excluded"],
+  "properties": {
+    "schemaVersion": {"const": "azco-manifest/v1"},
+    "environment": {"enum": ["dev", "demo"]},
+    "generation": {"type": "integer", "minimum": 1, "maximum": 999999},
+    "operationId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+    "capturedAt": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+\\+00:00$"},
+    "capturedByRunId": {"type": "string", "pattern": "^[0-9A-Za-z-]{1,40}$"},
+    "subscriptionIdSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "images": {
+      "type": "object", "additionalProperties": false,
+      "required": ["backend", "frontend", "migrate", "goldenRestore", "dbVerify"],
+      "properties": {
+        "backend": {"$ref": "#/$defs/digest"},
+        "frontend": {"$ref": "#/$defs/digest"},
+        "migrate": {"$ref": "#/$defs/digest"},
+        "goldenRestore": {"type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$"},
+        "dbVerify": {"type": "string", "pattern": "^[a-z0-9]+\\.azurecr\\.io/[a-z0-9/_-]+@sha256:[0-9a-f]{64}$"}
+      }
+    },
+    "identities": {
+      "type": "object", "additionalProperties": false,
+      "required": ["backend", "frontend", "migration", "goldenRestore"],
+      "properties": {
+        "backend": {"$ref": "#/$defs/identityId"},
+        "frontend": {"$ref": "#/$defs/identityId"},
+        "migration": {"$ref": "#/$defs/identityId"},
+        "goldenRestore": {"type": ["string", "null"], "pattern": "^/subscriptions/[0-9a-f-]{36}/[Rr]esource[Gg]roups/rg-noetva-(dev|demo)/providers/[Mm]icrosoft\\.[Mm]anaged[Ii]dentity/[Uu]ser[Aa]ssigned[Ii]dentities/noetva-(dev|demo)-eus2-id-backend$"}
+      }
+    },
+    "backend": {
+      "type": "object", "additionalProperties": false,
+      "required": ["oidcIssuer", "oidcAudience", "oidcJwksUrl", "oidcScopeClaim", "oidcTenantClaim", "corsOrigins"],
+      "properties": {
+        "oidcIssuer": {"type": "string", "pattern": "^https://[^\\s@]+$"},
+        "oidcAudience": {"type": "string", "pattern": "^[A-Za-z0-9:/._-]{1,200}$"},
+        "oidcJwksUrl": {"type": "string", "pattern": "^https://[^\\s@]+$"},
+        "oidcScopeClaim": {"type": "string", "pattern": "^[A-Za-z_]{1,40}$"},
+        "oidcTenantClaim": {"type": "string", "pattern": "^[A-Za-z_]{1,60}$"},
+        "corsOrigins": {"type": "string", "pattern": "^\\[[^\\]]{1,2000}\\]$"}
+      }
+    },
+    "scale": {
+      "type": "object", "additionalProperties": false,
+      "required": ["backendMinReplicas", "backendMaxReplicas", "frontendMinReplicas", "frontendMaxReplicas"],
+      "properties": {
+        "backendMinReplicas": {"type": "integer", "minimum": 0, "maximum": 0},
+        "backendMaxReplicas": {"type": "integer", "minimum": 1, "maximum": 3},
+        "frontendMinReplicas": {"type": "integer", "minimum": 0, "maximum": 0},
+        "frontendMaxReplicas": {"type": "integer", "minimum": 1, "maximum": 3}
+      }
+    },
+    "secretRefs": {
+      "type": "object", "additionalProperties": false,
+      "required": ["backend", "migrate", "goldenRestore"],
+      "properties": {
+        "backend": {"type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/secretRef"}},
+        "migrate": {"type": "array", "maxItems": 2, "items": {"$ref": "#/$defs/secretRef"}},
+        "goldenRestore": {"type": "array", "maxItems": 2, "items": {"$ref": "#/$defs/secretRef"}}
+      }
+    },
+    "customDomains": {
+      "type": "object", "additionalProperties": false, "required": ["frontend", "backend"],
+      "properties": {"frontend": {"$ref": "#/$defs/domain"}, "backend": {"$ref": "#/$defs/domain"}}
+    },
+    "customDomainVerificationId": {"type": "string", "pattern": "^[0-9A-Fa-f]{32,128}$"},
+    "migrationAlert": {
+      "type": "object", "additionalProperties": false, "required": ["name", "priorEnabled"],
+      "properties": {"name": {"type": "string", "pattern": "^noetva-(dev|demo)-eus2-alert-migration-job-failed$"}, "priorEnabled": {"type": "boolean"}}
+    },
+    "acrLocks": {
+      "type": "array", "minItems": 4, "maxItems": 6,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["repository", "digest"],
+        "properties": {"repository": {"type": "string", "pattern": "^[a-z0-9/_-]{1,100}$"}, "digest": {"$ref": "#/$defs/digest"}}
+      }
+    },
+    "accessRestoration": {
+      "type": "object", "additionalProperties": false, "required": ["c1Join", "c3SecRef", "assignments"],
+      "properties": {
+        "c1Join": {"type": "boolean"},
+        "c3SecRef": {"type": "boolean"},
+        "assignments": {
+          "type": "array", "minItems": 4, "maxItems": 10,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["principalKey", "roleName", "scopeType", "scopeName", "principalId", "roleDefinitionId"],
+            "properties": {
+              "principalKey": {"enum": ["cicd", "verifyExec"]},
+              "roleName": {"type": "string", "pattern": "^Noetva (CICD|AZCO) [A-Za-z ]{1,60}$"},
+              "scopeType": {"enum": ["Microsoft.App/containerApps", "Microsoft.App/jobs", "Microsoft.App/managedEnvironments"]},
+              "scopeName": {"type": "string", "pattern": "^noetva-(dev|demo)-eus2-[a-z-]+$"},
+              "principalId": {"type": "string", "pattern": "^[0-9a-f-]{36}$"},
+              "roleDefinitionId": {"type": "string", "pattern": "^/subscriptions/[0-9a-f-]{36}/providers/Microsoft\\.Authorization/roleDefinitions/[0-9a-f-]{36}$"}
+            }
+          }
+        }
+      }
+    },
+    "persistentInventory": {
+      "description": "CDD-097 s.8 E-10 per erratum E97-2 s.4.5/s.4.6: digests ONLY (no identifier).",
+      "type": "object", "additionalProperties": false,
+      "required": ["schema", "sha256", "parts", "rowCount", "rowDigests"],
+      "properties": {
+        "schema": {"const": "azco-inventory/v1"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "parts": {
+          "type": "object", "additionalProperties": false, "required": ["LIFECYCLE", "HIBERNATION"],
+          "properties": {
+            "LIFECYCLE": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "HIBERNATION": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          }
+        },
+        "rowCount": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "rowDigests": {"type": "array", "minItems": 1, "maxItems": 10000, "items": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+      }
+    },
+    "trustedFingerprint": {
+      "type": "object", "additionalProperties": false,
+      "required": ["contentFingerprint", "schemaFingerprint", "specVersion", "fingerprintAt"],
+      "properties": {
+        "contentFingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "schemaFingerprint": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "specVersion": {"type": "string", "pattern": "^[0-9.]{1,8}$"},
+        "fingerprintAt": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T"}
+      }
+    },
+    "dbVerifyContractSha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "excluded": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"type": "string", "pattern": "^noetva-(dev|demo)-eus2-[a-z-]+$"}}
+  },
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "identityId": {"type": "string", "pattern": "^/subscriptions/[0-9a-f-]{36}/[Rr]esource[Gg]roups/rg-noetva-(dev|demo)/providers/[Mm]icrosoft\\.[Mm]anaged[Ii]dentity/[Uu]ser[Aa]ssigned[Ii]dentities/noetva-(dev|demo)-eus2-id-(backend|frontend|migration)$"},
+    "secretRef": {
+      "type": "object", "additionalProperties": false, "required": ["name", "envName", "keyVaultUrl", "identityId"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z0-9-]{1,63}$"},
+        "envName": {"type": "string", "pattern": "^CTEC_[A-Z_]{1,60}$"},
+        "keyVaultUrl": {"type": "string", "pattern": "^https://noetva-(dev|demo)-eus2-kv\\.vault\\.azure\\.net/secrets/[a-z0-9-]{1,127}$"},
+        "identityId": {"$ref": "#/$defs/identityId"}
+      }
+    },
+    "domain": {
+      "type": "object", "additionalProperties": false, "required": ["hostname", "certificateName"],
+      "properties": {
+        "hostname": {"enum": ["app.noetva.ai", "api-dev.noetva.ai", "demo.noetva.ai", "api-demo.noetva.ai"]},
+        "certificateName": {"type": "string", "pattern": "^[a-z0-9-]{1,63}$"}
+      }
+    }
+  }
+}
