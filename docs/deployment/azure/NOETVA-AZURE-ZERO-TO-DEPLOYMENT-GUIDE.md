@@ -2107,6 +2107,126 @@ Order: **frontend, then backend, then PostgreSQL**. Confirm `Stopped` for all th
 
 ---
 
+# PART 45b — Three-script operation for environments NOT yet adopted (CDD-097 Amendment E97-5)
+
+**What this is.** Three commands that start and stop Dev and Demo from your Mac, using your own Azure CLI sign-in. They automate exactly the Part 45a manual Start/Stop and the Part 45 PostgreSQL re-stop.
+
+**What they never do:**
+- create, delete or reconfigure anything;
+- run migrations, restores, deployments or SQL;
+- touch DNS or secrets.
+
+**Where they apply.** Only Dev and Demo, and only while the environment is **not adopted** (Part 45a Step 0). For an adopted environment they refuse; see "Retirement" below.
+
+**Location.** The scripts live in `infra/azure/nonprod/` of your CTEC checkout. Run them from that folder:
+
+```bash
+cd ~/Developer/CTEC/infra/azure/nonprod
+```
+
+## One-time setup
+
+**1. Sign in to Azure** as yourself, and select the NonProd subscription:
+
+```bash
+az login
+az account set --subscription "Noetva NonProd"
+```
+
+**2. Record the NonProd identity.** This stores only SHA-256 digests of the subscription and tenant, never the IDs themselves, in `~/Library/Application Support/Noetva/azure-nonprod/`:
+
+```bash
+./stop-all.sh --init-identity --confirm "Noetva NonProd"
+```
+
+From then on, every script refuses to run if you are signed in to a different subscription or tenant, or as a non-user identity.
+
+## Everyday use
+
+| You want to… | Run | Takes |
+|---|---|---|
+| Work on Dev | `./start-dev.sh` (optionally `--hours 4` for a reminder after 4 hours; the default is 12) | ~5–15 min |
+| Give a demo | `./start-demo.sh` | ~5–15 min |
+| Stop everything | `./stop-all.sh` | ~5–10 min |
+| See the current state (read-only) | `./stop-all.sh --check` | ~30 s |
+
+**A start script:**
+- starts PostgreSQL, then the backend, then the frontend;
+- checks backend health (200), the frontend (200) and that an unauthenticated API request is refused (401);
+- then prints the address: `https://app.noetva.ai` (Dev) or `https://demo.noetva.ai` (Demo).
+
+If anything fails, it stops **only what it started**. Anything that was already running stays running.
+
+**`stop-all.sh`** stops Dev, then Demo: frontend, then backend, then PostgreSQL. If Dev fails, it still stops Demo.
+
+**Exit codes:**
+
+| Code | Meaning |
+|---|---|
+| 0 | Done |
+| 1 | Failed or refused |
+| 2 | One environment failed (`stop-all.sh`) |
+| 3 | Needs your attention (`--check`, `--guard`) |
+| 4 | Timed out waiting for Azure |
+| 130 | Interrupted |
+
+**Always run `./stop-all.sh` when you finish.** An idle environment costs about $0.41/day per running PostgreSQL server, until it is stopped.
+
+## Optional: the automatic-restart guard
+
+Azure restarts a stopped PostgreSQL server automatically after 7 days. `./stop-all.sh --guard` stops it again **only** when all of the following are true:
+- you stopped it with `stop-all.sh`;
+- both apps are still stopped;
+- at least 6 days have passed;
+- Azure's activity log shows no start request since then.
+
+In every other case, it reports and changes nothing. It never stops an environment you started.
+
+**Install** it as a background job that runs every 6 hours while your Mac is awake (replace the two placeholders first):
+
+```bash
+sed -e "s#REPLACE_WITH_REPO#$HOME/Developer/CTEC#" -e "s#REPLACE_WITH_HOME#$HOME#" \
+  ai.noetva.nonprod-guard.plist.example > ~/Library/LaunchAgents/ai.noetva.nonprod-guard.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ai.noetva.nonprod-guard.plist
+```
+
+- Results go to macOS notifications and `~/Library/Logs/noetva-nonprod-guard.log`.
+- `./stop-all.sh --check` shows the last guard result.
+
+**Remove** it:
+
+```bash
+launchctl bootout gui/$(id -u)/ai.noetva.nonprod-guard
+rm ~/Library/LaunchAgents/ai.noetva.nonprod-guard.plist
+```
+
+## When the Mac is offline, asleep or signed out
+
+The guard is a convenience, not a monitor. **The Part 45 daily check (H-2) still applies.** A successful `--check` or `--guard` within the last 24 hours counts as that check. Otherwise, run the Part 45 commands from any signed-in Azure CLI or Azure Cloud Shell, or use the Azure portal **Stop** button on the PostgreSQL server.
+
+If the Mac's Azure sign-in has expired, the guard reports and does nothing. Run `az login` again.
+
+## If something goes wrong
+
+**A start or stop failed, or was interrupted:**
+1. Run `./stop-all.sh --check` to see the real state.
+2. If you want everything off, run `./stop-all.sh` again; it is safe to repeat.
+3. If a script itself keeps failing, use the Part 45a manual Stop.
+
+**"Intent=UNKNOWN" or "TRANSITION":** the last run did not finish cleanly. Run `./stop-all.sh` (if you want it off) or the start script again. Either one records a clean state.
+
+**"Another Noetva NonProd script is running":** wait for it to finish. If none is running, the next run removes the stale lock automatically. If a run reports "lock exists without an owner record", run the `rm -rf` command it prints, after confirming no script is running.
+
+**"Refused: … does not match the recorded Noetva NonProd identity":** you are signed in to the wrong subscription or tenant. Run `az account set --subscription "Noetva NonProd"` and try again. Only if the NonProd subscription itself has genuinely changed: delete `identity.sha256` and repeat one-time setup step 2.
+
+## Retirement at adoption
+
+Once an environment is adopted by the lifecycle system (the lifecycle plane exists for it), the scripts refuse that environment. Part 45a Step 0 and the governed workflows then apply exclusively.
+- Run `./stop-all.sh` **before** adoption, because adoption requires a Stopped environment.
+- The other environment can keep using the scripts until it is adopted too.
+
+---
+
 # PART 46 — Backup
 
 Configured automatically: 7-day retention, automated, geo-redundant backup **disabled** for DEV (`geoRedundantBackup: 'Disabled'`).
