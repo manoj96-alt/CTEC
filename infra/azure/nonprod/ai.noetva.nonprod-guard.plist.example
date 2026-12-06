@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Optional per-user launchd agent for the Noetva NonProd guard (CDD-097 Amendment E97-5 s.8, s.9).
+  Runs stop-all.sh in guard mode every 6 hours while the Mac is awake and signed in to Azure.
+  The guard only re-stops PostgreSQL after an Azure automatic restart and reports when unsure.
+  It is a convenience, not a monitor: the guide Part 45 daily check remains your fallback.
+
+  Install (see guide Part 45b): replace REPLACE_WITH_REPO and REPLACE_WITH_HOME, copy to
+  ~/Library/LaunchAgents/ai.noetva.nonprod-guard.plist, then:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/ai.noetva.nonprod-guard.plist
+  Remove:
+    launchctl bootout gui/$(id -u)/ai.noetva.nonprod-guard
+    rm ~/Library/LaunchAgents/ai.noetva.nonprod-guard.plist
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>ai.noetva.nonprod-guard</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>REPLACE_WITH_REPO/infra/azure/nonprod/stop-all.sh</string>
+        <string>--guard</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+    <key>StartInterval</key>
+    <integer>21600</integer>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>REPLACE_WITH_HOME/Library/Logs/noetva-nonprod-guard.log</string>
+    <key>StandardErrorPath</key>
+    <string>REPLACE_WITH_HOME/Library/Logs/noetva-nonprod-guard.log</string>
+</dict>
+</plist>
