@@ -3,7 +3,8 @@
 # (CDD-097 Amendment E97-5). Sourced by start-dev.sh, start-demo.sh and stop-all.sh.
 #
 # Preconditions, state reads, waits, intent records, lock and logging only.
-# The only az commands used are the closed set of E97-5 s.4. Nothing here creates,
+# The only az commands used are the closed set of E97-5 s.4, as corrected by
+# Erratum E97-6 s.2 (Container Apps start/stop via az resource invoke-action). Nothing here creates,
 # deletes or reconfigures an Azure resource. Never prints subscription, tenant,
 # principal, client or resource IDs. Compatible with macOS /bin/bash 3.2 and bash 5.
 
@@ -21,6 +22,10 @@ NPOM_HTTP_TIMEOUT="${NOETVA_NONPROD_HTTP_TIMEOUT:-300}"
 NPOM_CMD_TIMEOUT="${NOETVA_NONPROD_CMD_TIMEOUT:-900}"
 NPOM_NOTIFY="${NOETVA_NONPROD_NOTIFY:-1}"
 NPOM_GUARD_MIN_AGE=518400 # 6 days (E97-5 s.8); intentionally not configurable
+NPOM_GUARD_MAX_AGE=7689600 # 89 days: older stop records exceed activity-log retention (90 days)
+NPOM_GUARD_CONFIRM=1800    # a suspected automatic restart is acted on only when first seen >= 30 min earlier
+NPOM_ACTIVITY_MAX=5000     # --max-events; a result reaching it may be truncated
+NPOM_APP_API_VERSION="2025-07-01" # Erratum E97-6 s.2; fixed
 NPOM_SCRIPT="${NPOM_SCRIPT:-nonprod}"
 
 NPOM_EXIT_OK=0
@@ -36,6 +41,7 @@ NPOM_LOCK_OWNED=0
 NPOM_INTERRUPTED=0
 NPOM_INFLIGHT_PID=""
 NPOM_RUN=""
+NPOM_LAST_REQ="ok"
 
 for _npom_v in "$NPOM_POLL_SECONDS" "$NPOM_PG_TIMEOUT" "$NPOM_APP_TIMEOUT" "$NPOM_HTTP_TIMEOUT" "$NPOM_CMD_TIMEOUT"; do
     case "$_npom_v" in
@@ -283,31 +289,74 @@ npom_label() {
 
 # ---------------------------------------------------------------- mutations and waits
 
-# Runs one az mutation (E97-5 s.4) with a client-side timeout. 124 = timed out (outcome unknown).
+npom_err_file() { printf '%s/mutate.err' "$NPOM_STATE_DIR"; }
+
+# Sanitized class of a failed mutation (never the raw CLI text): sets NPOM_LAST_REQ.
+npom_classify() { # rc errfile
+    local f="$2" c
+    case "$1" in
+        0) NPOM_LAST_REQ="ok"; return 0 ;;
+        124) NPOM_LAST_REQ="TIMEOUT (outcome unknown)"; return 0 ;;
+        130) NPOM_LAST_REQ="INTERRUPTED (outcome unknown)"; return 0 ;;
+    esac
+    if [ ! -f "$f" ]; then
+        NPOM_LAST_REQ="AZURE-OPERATION-FAILURE (outcome unknown)"
+    elif grep -q -i -E "misspelled|not recognized|unrecognized arguments|the following arguments are required" "$f"; then
+        NPOM_LAST_REQ="CLI-COMMAND-REJECTED (not applied)"
+    elif grep -q -i -E "AuthorizationFailed|does not have authorization|\(403\)" "$f"; then
+        NPOM_LAST_REQ="AUTHORIZATION-FAILURE (not applied)"
+    elif grep -q -i -E "az login|token.*expired|AADSTS" "$f"; then
+        NPOM_LAST_REQ="SIGN-IN-REQUIRED (not applied)"
+    elif grep -q -i -E "NoRegisteredProviderFound|InvalidApiVersion|InvalidResourceType" "$f"; then
+        NPOM_LAST_REQ="API-VERSION-REJECTED (not applied)"
+    elif grep -q -i -E "ResourceNotFound|ResourceGroupNotFound" "$f"; then
+        NPOM_LAST_REQ="RESOURCE-NOT-FOUND (not applied)"
+    elif grep -q -i -E "Conflict|\(409\)|another operation" "$f"; then
+        NPOM_LAST_REQ="CONFLICTING-OPERATION (outcome unknown)"
+    else
+        c="$(grep -o -E '\([A-Za-z]+\)' "$f" 2>/dev/null | head -n 1 | tr -d '()' || true)"
+        NPOM_LAST_REQ="AZURE-OPERATION-FAILURE${c:+ $c} (outcome unknown)"
+    fi
+}
+
+# Runs one az mutation (E97-5 s.4 / E97-6 s.2) with a client-side timeout. 124 = timed out (outcome unknown).
+# stdout is discarded; stderr goes to a private file that is only classified, never printed.
 npom_mutate() {
-    local ticks=0 rc=0
-    az "$@" >/dev/null 2>&1 &
+    local ticks=0 rc=0 ef
+    ef="$(npom_err_file)"
+    rm -f "$ef"
+    az "$@" >/dev/null 2>"$ef" &
     NPOM_INFLIGHT_PID=$!
     while kill -0 "$NPOM_INFLIGHT_PID" 2>/dev/null; do
         if [ "$NPOM_INTERRUPTED" = "1" ] || [ "$ticks" -ge $((NPOM_CMD_TIMEOUT * 5)) ]; then
             kill "$NPOM_INFLIGHT_PID" 2>/dev/null || true
             wait "$NPOM_INFLIGHT_PID" 2>/dev/null || true
             NPOM_INFLIGHT_PID=""
-            if [ "$NPOM_INTERRUPTED" = "1" ]; then return 130; fi
-            return 124
+            rm -f "$ef"
+            if [ "$NPOM_INTERRUPTED" = "1" ]; then rc=130; else rc=124; fi
+            npom_classify "$rc" "$ef"
+            return "$rc"
         fi
         sleep 0.2
         ticks=$((ticks + 1))
     done
     wait "$NPOM_INFLIGHT_PID" || rc=$?
     NPOM_INFLIGHT_PID=""
+    npom_classify "$rc" "$ef"
+    rm -f "$ef"
     return "$rc"
 }
 
 npom_issue() { # env kind action(start|stop)
+    case "$3" in start | stop) ;; *) return 2 ;; esac
     case "$2" in
         pg) npom_mutate postgres flexible-server "$3" -g "$(npom_rg "$1")" -n "$(npom_pg_name "$1")" ;;
-        *) npom_mutate containerapp "$3" -g "$(npom_rg "$1")" -n "$(npom_app_name "$1" "$2")" ;;
+        backend | frontend)
+            # Erratum E97-6 s.2: the exact closed form; there is no `az containerapp start|stop` for apps.
+            npom_mutate resource invoke-action --action "$3" -g "$(npom_rg "$1")" -n "$(npom_app_name "$1" "$2")" \
+                --resource-type Microsoft.App/containerApps --api-version "$NPOM_APP_API_VERSION" -o none
+            ;;
+        *) return 2 ;;
     esac
 }
 
@@ -338,22 +387,30 @@ npom_timeout_for() {
 }
 
 # Issues start/stop and waits for the target state. Returns 0, 1, 4 or 130.
+# On failure NPOM_LAST_STATE also carries the sanitized request class (NPOM_LAST_REQ).
 npom_drive() { # env kind action target
     local env="$1" kind="$2" action="$3" target="$4" rc=0 s before
     before="$(npom_read_state "$env" "$kind")" || before=""
+    NPOM_LAST_REQ="ok"
     npom_issue "$env" "$kind" "$action" || rc=$?
-    if [ "$rc" = "130" ]; then return 130; fi
+    if [ "$rc" = "130" ]; then
+        NPOM_LAST_STATE="interrupted; request: $NPOM_LAST_REQ"
+        return 130
+    fi
     if [ "$rc" != "0" ] && [ "$rc" != "124" ]; then
         # The request failed. Only keep waiting if Azure shows the component changing.
         s="$(npom_read_state "$env" "$kind")" || s=""
         if [ "$s" = "$target" ]; then return 0; fi
         if [ -z "$s" ] || [ "$s" = "$before" ]; then
-            NPOM_LAST_STATE="${s:-unreadable}"
+            NPOM_LAST_STATE="${s:-unreadable}; request: $NPOM_LAST_REQ"
             return 1
         fi
     fi
     rc=0
     npom_wait "$env" "$kind" "$target" "$(npom_timeout_for "$kind")" || rc=$?
+    if [ "$rc" != "0" ] && [ "$NPOM_LAST_REQ" != "ok" ]; then
+        NPOM_LAST_STATE="$NPOM_LAST_STATE; request: $NPOM_LAST_REQ"
+    fi
     return "$rc"
 }
 
@@ -508,6 +565,7 @@ npom_lock_release() {
 
 npom_on_exit() {
     if [ -n "$NPOM_INFLIGHT_PID" ]; then kill "$NPOM_INFLIGHT_PID" 2>/dev/null || true; fi
+    rm -f "$(npom_err_file)" 2>/dev/null || true
     npom_lock_release
 }
 
@@ -880,9 +938,24 @@ npom_check() {
 NPOM_G_OUTCOME=""
 NPOM_G_DETAIL=""
 
+npom_suspect_file() { printf '%s/%s.restart-suspect' "$NPOM_STATE_DIR" "$1"; }
+
+# Epoch at which an automatic restart was first suspected for env (empty if none or unreadable).
+npom_suspect_since() {
+    local f v=""
+    f="$(npom_suspect_file "$1")"
+    if [ -f "$f" ]; then IFS= read -r v <"$f" || true; fi
+    case "$v" in '' | *[!0-9]*) v="" ;; esac
+    printf '%s' "$v"
+}
+
 npom_guard_env() { # env -> sets NPOM_G_OUTCOME and NPOM_G_DETAIL
-    local env="$1" rc pg be fe now age id n
+    local env="$1" rc pg be fe now age id n out total first nl
     NPOM_G_DETAIL=""
+    # Any outcome other than a confirmed containment clears a pending restart suspicion.
+    # (It is re-created below when the evidence still points to an automatic restart.)
+    first="$(npom_suspect_since "$env")"
+    rm -f "$(npom_suspect_file "$env")"
     rc=0
     npom_check_unadopted "$env" || rc=$?
     if [ "$rc" = "1" ]; then
@@ -946,13 +1019,21 @@ npom_guard_env() { # env -> sets NPOM_G_OUTCOME and NPOM_G_DETAIL
         NPOM_G_DETAIL="PostgreSQL is running less than 6 days after the recorded stop (unexpected)"
         return 0
     fi
+    if [ "$age" -gt "$NPOM_GUARD_MAX_AGE" ]; then
+        NPOM_G_OUTCOME="AMBIGUOUS"
+        NPOM_G_DETAIL="the recorded stop is older than the activity-log retention; evidence incomplete. If $env should be off, run ./stop-all.sh"
+        return 0
+    fi
     if ! id="$(az postgres flexible-server show -g "$(npom_rg "$env")" -n "$(npom_pg_name "$env")" --query id -o tsv 2>/dev/null)" || [ -z "$id" ]; then
         NPOM_G_OUTCOME="AMBIGUOUS"
         NPOM_G_DETAIL="activity log could not be read"
         return 0
     fi
-    if ! n="$(az monitor activity-log list --resource-id "$id" --start-time "$NPOM_I_SINCE" --max-events 5000 \
-        --query "length([?contains(operationName.value || '', 'lexibleServers/start') || contains(operationName.value || '', 'lexibleservers/start')])" \
+    # Explicit window [SINCE, now]: without --end-time the CLI covers only 6 hours (Erratum E97-6 D2).
+    # Returns two lines: events in the window, and start requests among them.
+    if ! out="$(az monitor activity-log list --resource-id "$id" --start-time "$NPOM_I_SINCE" --end-time "$(npom_now)" \
+        --max-events "$NPOM_ACTIVITY_MAX" \
+        --query "[length(@), length([?contains(operationName.value || '', 'lexibleServers/start') || contains(operationName.value || '', 'lexibleservers/start')])]" \
         -o tsv 2>/dev/null)"; then
         id=""
         NPOM_G_OUTCOME="AMBIGUOUS"
@@ -960,19 +1041,37 @@ npom_guard_env() { # env -> sets NPOM_G_OUTCOME and NPOM_G_DETAIL
         return 0
     fi
     id=""
-    case "$n" in
-        0) ;;
-        '' | *[!0-9]*)
+    nl=$'\n'
+    out="${out//$'\r'/}"
+    total="${out%%"$nl"*}"
+    n="${out#*"$nl"}"
+    case "$out" in *"$nl"*) ;; *) n="" ;; esac
+    n="${n%%"$nl"*}"
+    case "$total:$n" in
+        *[!0-9:]* | :* | *:)
             NPOM_G_OUTCOME="AMBIGUOUS"
             NPOM_G_DETAIL="activity log could not be read"
             return 0
             ;;
-        *)
-            NPOM_G_OUTCOME="AMBIGUOUS"
-            NPOM_G_DETAIL="a start request is recorded since the stop; looks intentional"
-            return 0
-            ;;
     esac
+    if [ "$total" -ge "$NPOM_ACTIVITY_MAX" ]; then
+        NPOM_G_OUTCOME="AMBIGUOUS"
+        NPOM_G_DETAIL="activity log result may be truncated; evidence incomplete"
+        return 0
+    fi
+    if [ "$n" != "0" ]; then
+        NPOM_G_OUTCOME="AMBIGUOUS"
+        NPOM_G_DETAIL="a start request is recorded since the stop; looks intentional"
+        return 0
+    fi
+    # No start request is recorded, but a recent one may not be ingested yet. Act only when the
+    # same evidence was already seen by a guard run at least 30 minutes earlier.
+    if [ -z "$first" ] || [ $((now - first)) -lt "$NPOM_GUARD_CONFIRM" ]; then
+        printf '%s\n' "${first:-$now}" >"$(npom_suspect_file "$env")"
+        NPOM_G_OUTCOME="AMBIGUOUS"
+        NPOM_G_DETAIL="possible automatic restart; the activity log may not be complete yet. Will act only if a run at least 30 minutes after first sighting confirms it"
+        return 0
+    fi
     rc=0
     npom_drive "$env" pg stop Stopped || rc=$?
     if [ "$rc" = "0" ]; then
