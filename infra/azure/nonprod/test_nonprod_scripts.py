@@ -1,8 +1,17 @@
 """LOCAL / MOCKED tests for the NonProd Operating Model scripts (CDD-097
-Amendment E97-5 s.14). A fake `az` and a fake `curl` on PATH model Dev and
-Demo; nothing here touches Azure. Real Azure behaviour (platform state names,
-timings, the activity-log shape of an automatic restart) is a live-acceptance
-obligation, not proven here.
+Amendment E97-5 s.14, Erratum E97-6 s.5). A fake `az` and a fake `curl` on PATH
+model Dev and Demo; nothing here touches Azure. Real Azure behaviour (platform
+state names, timings, the activity-log shape of an automatic restart) is a
+live-acceptance obligation, not proven here.
+
+The fake `az` rejects every command form it does not model with exit 2, the way
+the real CLI parser rejects an unknown command (the 2026-12-06 escape: the
+nonexistent `az containerapp start|stop`). Its activity log honours
+--start-time/--end-time with the real CLI's 6-hour default window.
+
+The real-CLI contract tests (test_real_cli_*) run the installed `az` with
+--help only; they never contact Azure. They skip where `az` is absent (CI);
+set NPOM_REQUIRE_REAL_AZ=1 on the owner's Mac to make a missing `az` a failure.
 
 Set NPOM_TEST_BASH to choose the interpreter (default: /bin/bash, which is
 bash 3.2 on macOS)."""
@@ -29,7 +38,9 @@ SCRIPTS = ("start-dev.sh", "start-demo.sh", "stop-all.sh", "nonprod_lib.sh")
 SUB = "6f1c2a7e-0b9d-4c3e-9a51-7d2e8f4b1c90"
 TENANT = "0a9b8c7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d"
 PG_ID = {e: f"/subscriptions/{SUB}/resourceGroups/rg-noetva-{e}/providers/Microsoft.DBforPostgreSQL/flexibleServers/noetva-{e}-eus2-pg" for e in ("dev", "demo")}
-SECRETS = (SUB, TENANT, "Microsoft.DBforPostgreSQL/flexibleServers")
+RAW_ERR = "RAWCLIERR-7f3a"  # marker in every fake CLI error; raw CLI text must never be printed
+SECRETS = (SUB, TENANT, "Microsoft.DBforPostgreSQL/flexibleServers", RAW_ERR)
+APP_API = "2025-07-01"
 
 FAKE_AZ = r'''#!__PY__
 import json, os, sys, time
@@ -48,10 +59,26 @@ def out(v):
     save()
     print(v)
     sys.exit(0)
-def fail():
+MSG = {
+    "fail": "(InternalServerError) RAWCLIERR-7f3a operation failed",
+    "fail_auth": "(AuthorizationFailed) RAWCLIERR-7f3a The client does not have authorization",
+    "fail_conflict": "(Conflict) RAWCLIERR-7f3a another operation is in progress",
+    "fail_notfound": "(ResourceNotFound) RAWCLIERR-7f3a was not found",
+    "fail_signin": "RAWCLIERR-7f3a Please run 'az login' to setup account.",
+    "fail_apiversion": "(InvalidApiVersionParameter) RAWCLIERR-7f3a InvalidApiVersion for the resource type",
+}
+def fail(kind="fail"):
     save()
-    sys.stderr.write("ERROR: fake failure for /subscriptions/%s tenant %s\n" % (s["account"]["sub"], s["account"]["tenant"]))
+    sys.stderr.write("ERROR: %s for /subscriptions/%s tenant %s\n" % (MSG.get(kind, MSG["fail"]), s["account"]["sub"], s["account"]["tenant"]))
     sys.exit(1)
+def reject(word):
+    # The real CLI parser: unknown command, exit 2, nothing sent to Azure.
+    save()
+    sys.stderr.write("ERROR: '%s' is misspelled or not recognized by the system. RAWCLIERR-7f3a\n" % word)
+    sys.exit(2)
+def epoch(v):
+    import calendar
+    return calendar.timegm(time.strptime(v, "%Y-%m-%dT%H:%M:%SZ"))
 def ident():
     env = opt("-g").split("-")[-1]
     kind = opt("-n").split("-")[-1]
@@ -79,10 +106,23 @@ if argv[:2] == ["resource", "list"]:
     out(s["lifecycle_storage"].get(opt("--name").replace("noetvalifecycle", ""), 0))
 if argv[:2] == ["monitor", "activity-log"]:
     env = [e for e in ("dev", "demo") if opt("--resource-id") == s["pg_id"][e]]
-    v = s["activity"].get(env[0]) if env else "error"
-    if v == "error" or not opt("--start-time"):
+    mode = s["activity_mode"].get(env[0]) if env else "error"
+    if mode == "error" or not opt("--start-time"):
         fail()
-    out(v)
+    if mode == "garbage":
+        out("n/a")
+    start = epoch(opt("--start-time"))
+    # The real CLI: without --end-time the window is [start, start + 6 h].
+    end = epoch(opt("--end-time")) if opt("--end-time") else start + 6 * 3600
+    cap = int(opt("--max-events") or 50)
+    events = [e for e in s["events"][env[0]] if start <= e[0] <= end][:cap]
+    q = opt("--query") or ""
+    starts = len([e for e in events if "lexibleServers/start" in e[1]])
+    if q.startswith("[length(@), length("):
+        out("%d\n%d" % (len(events), starts))
+    if q.startswith("length("):
+        out(starts)
+    reject("query")
 if argv[0] in ("postgres", "containerapp") and "show" in argv[1:3]:
     env, kind = ident()
     key = env + "." + kind
@@ -96,7 +136,18 @@ if argv[0] in ("postgres", "containerapp") and "show" in argv[1:3]:
         out("backend-%s.fake.example" % env)
     tick(env, kind)
     out(s["res"][env][kind])
-action = argv[2] if argv[:2] == ["postgres", "flexible-server"] else argv[1]
+if argv[0] == "containerapp" and argv[1] in ("start", "stop"):
+    reject(argv[1])  # no such command for container apps in the real CLI
+if argv[:2] == ["resource", "invoke-action"]:
+    # Only the exact Erratum E97-6 s.2 form is modelled; anything else is rejected.
+    if (opt("--resource-type") != "Microsoft.App/containerApps" or opt("--api-version") != "2025-07-01"
+            or opt("--action") not in ("start", "stop") or s["behavior"].get("invoke") == "rejected"):
+        reject("invoke-action")
+    action = opt("--action")
+elif argv[:2] == ["postgres", "flexible-server"]:
+    action = argv[2]
+else:
+    action = None
 if action in ("start", "stop"):
     env, kind = ident()
     target = ("Ready" if kind == "pg" else "Running") if action == "start" else "Stopped"
@@ -112,8 +163,8 @@ if action in ("start", "stop"):
         out("")
     if b == "never":
         out("")
-    if b == "fail":
-        fail()
+    if b in MSG:
+        fail(b)
     if b == "fail_applied":
         s["res"][env][kind] = target
         fail()
@@ -161,8 +212,10 @@ ALLOWED = [re.compile(p) for p in (
     r"^containerapp show -g rg-noetva-(dev|demo) -n noetva-\1-eus2-(backend|frontend) --query properties\.runningStatus -o tsv$",
     r"^containerapp show -g rg-noetva-(dev|demo) -n noetva-\1-eus2-backend --query properties\.configuration\.ingress\.fqdn -o tsv$",
     r"^postgres flexible-server (start|stop) -g rg-noetva-(dev|demo) -n noetva-\2-eus2-pg$",
-    r"^containerapp (start|stop) -g rg-noetva-(dev|demo) -n noetva-\2-eus2-(backend|frontend)$",
-    r"^monitor activity-log list --resource-id \S+ --start-time \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ --max-events 5000 --query .+ -o tsv$",
+    r"^resource invoke-action --action (start|stop) -g rg-noetva-(dev|demo) -n noetva-\2-eus2-(backend|frontend) "
+    r"--resource-type Microsoft\.App/containerApps --api-version 2025-07-01 -o none$",
+    r"^monitor activity-log list --resource-id \S+ --start-time \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ "
+    r"--end-time \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ --max-events 5000 --query .+ -o tsv$",
 )]
 
 
@@ -198,7 +251,8 @@ class Harness:
             "behavior": {},
             "pending": {},
             "show_fail": {},
-            "activity": {"dev": 0, "demo": 0},
+            "activity_mode": {},
+            "events": {"dev": [], "demo": []},
             "pg_id": PG_ID,
             "http": {e: {"health": [200], "frontend": [200], "oqi": [401]} for e in ("dev", "demo")},
         })
@@ -229,6 +283,13 @@ class Harness:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         (self.state_dir / "identity.sha256").write_text(f"SUBSCRIPTION_SHA256={digest(sub)}\nTENANT_SHA256={digest(tenant)}\n")
         (self.state_dir / "identity.sha256").chmod(0o600)
+
+    def add_event(self, env, when, op="Microsoft.DBforPostgreSQL/flexibleServers/start/action"):
+        self.update(lambda s: s["events"][env].append([int(when.timestamp()), op]))
+
+    def suspect(self, env, age):
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / f"{env}.restart-suspect").write_text(f"{int((datetime.now(timezone.utc) - age).timestamp())}\n")
 
     def write_intent(self, env, state, age=timedelta(0), until=None):
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -286,8 +347,10 @@ class Harness:
         for c in self.az_calls():
             if c[:2] == ["postgres", "flexible-server"] and c[2] in ("start", "stop"):
                 out.append((c[2], c[c.index("-n") + 1]))
+            elif c[:2] == ["resource", "invoke-action"]:
+                out.append((c[c.index("--action") + 1], c[c.index("-n") + 1]))
             elif c[0] == "containerapp" and c[1] in ("start", "stop"):
-                out.append((c[1], c[c.index("-n") + 1]))
+                out.append((c[1], c[c.index("-n") + 1]))  # never valid; the fixture rejects it
         return out
 
     def clear_calls(self):
@@ -741,12 +804,20 @@ def test_guard_contains_automatic_restart(h):
     for e in ("dev", "demo"):
         h.write_intent(e, "STOPPED", age=SEVEN_DAYS)
     h.set_res("dev", pg="Ready")
+    # First sighting: report only, because a recent start may not be in the activity log yet.
+    p, g = guard(h)
+    assert p.returncode == 3 and "AMBIGUOUS" in g["dev"] and "possible automatic restart" in g["dev"]
+    assert h.mutations() == []
+    assert (h.state_dir / "dev.restart-suspect").exists()
+    # A run 31 minutes after the first sighting, with the same evidence, contains it.
+    h.suspect("dev", timedelta(minutes=31))
     p, g = guard(h)
     assert p.returncode == 3
     assert "AUTO_RESTART_CONTAINED" in g["dev"] and " OK" in g["demo"]
     assert h.mutations() == [("stop", "noetva-dev-eus2-pg")]
     assert h.res("dev") == STOPPED
     assert h.intent("dev")["STATE"] == "STOPPED"
+    assert not (h.state_dir / "dev.restart-suspect").exists()
 
 
 def test_guard_never_stops_intentional_start(h):
@@ -790,10 +861,11 @@ def test_guard_refuses_without_complete_evidence(h, case):
     h.write_intent("dev", "STOPPED", age=timedelta(days=1) if case == "too-recent" else SEVEN_DAYS)
     h.write_intent("demo", "STOPPED")
     h.set_res("dev", pg="Starting" if case == "pg-transition" else "Ready")
+    h.suspect("dev", timedelta(hours=1))  # even with a confirmed prior sighting
     if case == "start-event":
-        h.update(lambda s: s["activity"].__setitem__("dev", 1))
+        h.add_event("dev", datetime.now(timezone.utc) - timedelta(hours=2))
     if case == "activity-error":
-        h.update(lambda s: s["activity"].__setitem__("dev", "error"))
+        h.update(lambda s: s["activity_mode"].__setitem__("dev", "error"))
     if case == "app-running":
         h.set_res("dev", backend="Running")
     if case == "id-unreadable":
@@ -822,6 +894,7 @@ def test_guard_contain_failure_exit_1(h):
     for e in ("dev", "demo"):
         h.write_intent(e, "STOPPED", age=SEVEN_DAYS)
     h.set_res("dev", pg="Ready")
+    h.suspect("dev", timedelta(hours=1))
     h.behave("dev.pg.stop", "fail")
     p, g = guard(h)
     assert p.returncode == 1 and "CONTAIN_FAILED" in g["dev"]
@@ -900,3 +973,213 @@ def test_interrupted_stop_exits_130_and_rerun_finishes(h):
     h.behave("dev.backend.stop", "ok")
     assert h.run("stop-all.sh").returncode == 0
     assert h.intent("dev")["STATE"] == "STOPPED" and h.intent("demo")["STATE"] == "STOPPED"
+
+
+# ------------------------------------------------------------------ Erratum E97-6: real Azure CLI contract
+#
+# These run the INSTALLED az with --help only (no Azure call). They are the check that
+# would have caught D1: the mocked CLI alone accepted a command the real CLI does not have.
+
+REAL_AZ = shutil.which("az", path=os.environ.get("PATH"))
+needs_real_az = pytest.mark.skipif(REAL_AZ is None and os.environ.get("NPOM_REQUIRE_REAL_AZ") != "1",
+                                   reason="az not installed (CI); required on the owner's Mac via NPOM_REQUIRE_REAL_AZ=1")
+
+# Every command form the scripts use (E97-5 s.4 as corrected by E97-6 s.2).
+CONTRACT = (
+    ("account", "show"),
+    ("group", "exists"),
+    ("resource", "list"),
+    ("postgres", "flexible-server", "show"),
+    ("postgres", "flexible-server", "start"),
+    ("postgres", "flexible-server", "stop"),
+    ("containerapp", "show"),
+    ("monitor", "activity-log", "list"),
+    ("resource", "invoke-action"),
+)
+
+
+def real_help(*words):
+    assert REAL_AZ is not None, "NPOM_REQUIRE_REAL_AZ=1 but az is not on PATH"
+    env = dict(os.environ, AZURE_CORE_COLLECT_TELEMETRY="false", AZURE_CORE_NO_COLOR="true")
+    return subprocess.run([REAL_AZ, *words, "--help"], capture_output=True, text=True, timeout=180, env=env,
+                          stdin=subprocess.DEVNULL)
+
+
+@needs_real_az
+@pytest.mark.parametrize("words", CONTRACT, ids=[" ".join(w) for w in CONTRACT])
+def test_real_cli_command_form_exists(words):
+    p = real_help(*words)
+    assert p.returncode == 0, f"az {' '.join(words)} is not a command of the installed CLI"
+
+
+@needs_real_az
+def test_real_cli_replacement_and_guard_parameters():
+    h = real_help("resource", "invoke-action").stdout
+    for flag in ("--action", "--resource-type", "--api-version", "--resource-group", "--name"):
+        assert flag in h, flag
+    h = real_help("monitor", "activity-log", "list").stdout
+    for flag in ("--resource-id", "--start-time", "--end-time", "--max-events"):
+        assert flag in h, flag
+
+
+@needs_real_az
+@pytest.mark.parametrize("action", ["start", "stop"])
+def test_real_cli_rejects_the_original_app_commands(action):
+    # The 2026-12-06 defect: `az containerapp start|stop` does not exist for apps.
+    assert real_help("containerapp", action).returncode != 0
+
+
+# ------------------------------------------------------------------ Erratum E97-6: D1 regression (mocked)
+
+def test_library_never_uses_the_nonexistent_app_commands():
+    src = "\n".join(l for l in (HERE / "nonprod_lib.sh").read_text().splitlines() if not l.lstrip().startswith("#"))
+    assert not re.search(r"\bcontainerapp\s+\"?\$?\{?[0-9a-z]*\}?\"?\s*(start|stop)\b", src)
+    assert "npom_mutate containerapp" not in src
+    assert "--resource-type Microsoft.App/containerApps" in src and 'NPOM_APP_API_VERSION="2025-07-01"' in src
+    assert " rest " not in src and "az rest" not in src
+
+
+def test_fake_cli_rejects_the_original_commands_like_the_real_cli(h):
+    p = subprocess.run([str(h.bin / "az"), "containerapp", "start", "-g", "rg-noetva-dev", "-n", "noetva-dev-eus2-backend"],
+                       env=h.env(), capture_output=True, text=True)
+    assert p.returncode == 2 and "misspelled" in p.stderr
+    h.clear_calls()
+
+
+@pytest.mark.parametrize("env", ["dev", "demo"])
+def test_app_mutations_use_the_exact_e97_6_form(h, env):
+    h.set_res(env, pg="Ready")
+    assert h.run(f"start-{env}.sh").returncode == 0
+    assert h.run("stop-all.sh").returncode == 0
+    inv = [c for c in h.az_calls() if c[:2] == ["resource", "invoke-action"]]
+    assert inv == [["resource", "invoke-action", "--action", a, "-g", f"rg-noetva-{env}", "-n", f"noetva-{env}-eus2-{k}",
+                    "--resource-type", "Microsoft.App/containerApps", "--api-version", APP_API, "-o", "none"]
+                   for a, k in (("start", "backend"), ("start", "frontend"), ("stop", "frontend"), ("stop", "backend"))]
+
+
+def test_cli_rejection_reproduces_the_2026_12_06_failure_and_is_contained(h):
+    # Same shape as the failed live acceptance: PostgreSQL starts, the app command is rejected (exit 2).
+    h.write_intent("dev", "STOPPED")
+    before = (h.state_dir / "dev.intent").read_text()
+    h.behave("invoke", "rejected")
+    p = h.run("start-dev.sh")
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "Backend did not reach Running" in p.stderr
+    assert "CLI-COMMAND-REJECTED (not applied)" in p.stderr
+    assert "Containment complete" in p.stdout
+    assert h.res("dev") == STOPPED
+    assert ("start", "noetva-dev-eus2-pg") in h.mutations() and ("stop", "noetva-dev-eus2-pg") in h.mutations()
+    assert (h.state_dir / "dev.intent").read_text() == before
+
+
+@pytest.mark.parametrize("behavior,text,code", [
+    ("fail_auth", "AUTHORIZATION-FAILURE (not applied)", 1),
+    ("fail_signin", "SIGN-IN-REQUIRED (not applied)", 1),
+    ("fail_apiversion", "API-VERSION-REJECTED (not applied)", 1),
+    ("fail_notfound", "RESOURCE-NOT-FOUND (not applied)", 1),
+    ("fail_conflict", "CONFLICTING-OPERATION (outcome unknown)", 1),
+    ("fail", "AZURE-OPERATION-FAILURE InternalServerError (outcome unknown)", 1),
+    ("hang", "TIMEOUT (outcome unknown)", 4),
+])
+def test_failed_requests_are_reported_by_sanitized_class(h, behavior, text, code):
+    h.behave("dev.backend.start", behavior)
+    p = h.run("start-dev.sh", NOETVA_NONPROD_CMD_TIMEOUT="1")
+    assert p.returncode == code, p.stdout + p.stderr
+    assert text in p.stderr
+    assert h.res("dev") == STOPPED  # contained (PostgreSQL was started by this run)
+    assert not (h.state_dir / "mutate.err").exists()
+    # The fixture asserts that the raw CLI text and the fake IDs never appear anywhere.
+
+
+def test_stop_failure_is_reported_by_sanitized_class(h):
+    h.set_res("dev", **RUNNING)
+    h.behave("dev.frontend.stop", "fail_auth")
+    p = h.run("stop-all.sh")
+    assert p.returncode == 2
+    assert "Frontend: could not confirm Stopped (last state: Running; request: AUTHORIZATION-FAILURE (not applied))" in p.stderr
+    assert h.intent("dev")["STATE"] == "UNKNOWN"
+
+
+# ------------------------------------------------------------------ Erratum E97-6: D2 regression (mocked)
+
+def activity(h, env, *extra):
+    p = subprocess.run([str(h.bin / "az"), "monitor", "activity-log", "list", "--resource-id", PG_ID[env], *extra,
+                        "--max-events", "5000", "--query", "[length(@), length([?x])]", "-o", "tsv"],
+                       env=h.env(), capture_output=True, text=True)
+    h.clear_calls()
+    return p.stdout.split()
+
+
+def test_fake_activity_log_has_the_real_six_hour_default_window(h):
+    stop = datetime.now(timezone.utc) - SEVEN_DAYS
+    h.add_event("dev", stop + timedelta(days=6))
+    assert activity(h, "dev", "--start-time", iso(stop)) == ["0", "0"]  # the original guard query saw nothing
+    assert activity(h, "dev", "--start-time", iso(stop), "--end-time", iso(datetime.now(timezone.utc))) == ["1", "1"]
+
+
+def test_guard_sees_an_intentional_start_six_days_after_shutdown(h):
+    # D2: the original query (no --end-time) missed this and the guard would have stopped the server.
+    h.write_intent("dev", "STOPPED", age=SEVEN_DAYS)
+    h.write_intent("demo", "STOPPED")
+    h.set_res("dev", pg="Ready")
+    h.add_event("dev", datetime.now(timezone.utc) - timedelta(days=1))
+    h.suspect("dev", timedelta(hours=2))
+    p, g = guard(h)
+    assert p.returncode == 3 and "AMBIGUOUS" in g["dev"] and "start request is recorded" in g["dev"]
+    assert h.mutations() == []
+    q = [c for c in h.az_calls() if c[:2] == ["monitor", "activity-log"]]
+    assert q and all("--end-time" in c for c in q)
+
+
+@pytest.mark.parametrize("case", ["garbage", "truncated", "retention", "unrelated-start-op-only-before-stop"])
+def test_guard_fails_closed_on_incomplete_evidence(h, case):
+    age = timedelta(days=95) if case == "retention" else SEVEN_DAYS
+    h.write_intent("dev", "STOPPED", age=age)
+    h.write_intent("demo", "STOPPED")
+    h.set_res("dev", pg="Ready")
+    h.suspect("dev", timedelta(hours=2))
+    if case == "garbage":
+        h.update(lambda s: s["activity_mode"].__setitem__("dev", "garbage"))
+    if case == "truncated":
+        t = int((datetime.now(timezone.utc) - timedelta(days=3)).timestamp())
+        h.update(lambda s: s["events"].__setitem__("dev", [[t, "Microsoft.Insights/diagnosticSettings/write"]] * 5000))
+    if case == "unrelated-start-op-only-before-stop":
+        # A start before the recorded stop is outside the window: the guard still needs its 30-min confirmation.
+        h.add_event("dev", datetime.now(timezone.utc) - timedelta(days=8))
+        h.suspect("dev", timedelta(minutes=5))
+    p, g = guard(h)
+    assert p.returncode == 3 and "AMBIGUOUS" in g["dev"], g
+    assert h.mutations() == []
+    expected = {"garbage": "could not be read", "truncated": "truncated", "retention": "retention",
+                "unrelated-start-op-only-before-stop": "possible automatic restart"}[case]
+    assert expected in g["dev"]
+    if case == "retention":
+        assert not any(c[:2] == ["monitor", "activity-log"] for c in h.az_calls())
+
+
+def test_guard_ingestion_delay_requires_a_confirming_run(h):
+    h.write_intent("dev", "STOPPED", age=SEVEN_DAYS)
+    h.write_intent("demo", "STOPPED")
+    h.set_res("dev", pg="Ready")
+    p, g = guard(h)                      # first sighting: no action
+    assert "possible automatic restart" in g["dev"] and h.mutations() == []
+    first = (h.state_dir / "dev.restart-suspect").read_text()
+    p, g = guard(h)                      # a run minutes later: still no action, first sighting kept
+    assert "possible automatic restart" in g["dev"] and h.mutations() == []
+    assert (h.state_dir / "dev.restart-suspect").read_text() == first
+    h.add_event("dev", datetime.now(timezone.utc) - timedelta(minutes=20))  # a late-ingested manual start
+    h.suspect("dev", timedelta(minutes=45))
+    p, g = guard(h)                      # confirmation run sees it: intentional, never stopped
+    assert "start request is recorded" in g["dev"] and h.mutations() == []
+    assert not (h.state_dir / "dev.restart-suspect").exists()
+
+
+def test_guard_suspicion_is_cleared_when_the_server_is_stopped_again(h):
+    h.write_intent("dev", "STOPPED", age=SEVEN_DAYS)
+    h.write_intent("demo", "STOPPED")
+    h.set_res("dev", pg="Ready")
+    guard(h)
+    assert (h.state_dir / "dev.restart-suspect").exists()
+    h.set_res("dev", pg="Stopped")
+    p, g = guard(h)
+    assert " OK" in g["dev"] and not (h.state_dir / "dev.restart-suspect").exists()

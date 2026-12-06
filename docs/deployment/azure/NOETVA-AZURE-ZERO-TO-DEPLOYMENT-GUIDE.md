@@ -2066,8 +2066,8 @@ This procedure exists only to keep Dev/Demo usable **before** lifecycle adoption
 ```bash
 az postgres flexible-server start -g rg-noetva-<env> -n noetva-<env>-eus2-pg
 az postgres flexible-server show  -g rg-noetva-<env> -n noetva-<env>-eus2-pg --query state -o tsv   # wait for Ready
-az containerapp start -g rg-noetva-<env> -n noetva-<env>-eus2-backend
-az containerapp start -g rg-noetva-<env> -n noetva-<env>-eus2-frontend
+az resource invoke-action --action start -g rg-noetva-<env> -n noetva-<env>-eus2-backend --resource-type Microsoft.App/containerApps --api-version 2025-07-01 -o none
+az resource invoke-action --action start -g rg-noetva-<env> -n noetva-<env>-eus2-frontend --resource-type Microsoft.App/containerApps --api-version 2025-07-01 -o none
 az containerapp show  -g rg-noetva-<env> -n noetva-<env>-eus2-backend  --query properties.runningStatus -o tsv  # Running
 ```
 Order: **PostgreSQL first** (wait for `Ready`), then backend, then frontend.
@@ -2082,8 +2082,8 @@ If any check fails, run the manual Stop.
 
 **Manual Stop (unadopted only).** `[AZURE MUTATION -- operator only]`
 ```bash
-az containerapp stop -g rg-noetva-<env> -n noetva-<env>-eus2-frontend
-az containerapp stop -g rg-noetva-<env> -n noetva-<env>-eus2-backend
+az resource invoke-action --action stop -g rg-noetva-<env> -n noetva-<env>-eus2-frontend --resource-type Microsoft.App/containerApps --api-version 2025-07-01 -o none
+az resource invoke-action --action stop -g rg-noetva-<env> -n noetva-<env>-eus2-backend --resource-type Microsoft.App/containerApps --api-version 2025-07-01 -o none
 az postgres flexible-server stop -g rg-noetva-<env> -n noetva-<env>-eus2-pg
 az postgres flexible-server show -g rg-noetva-<env> -n noetva-<env>-eus2-pg --query state -o tsv   # wait for Stopped
 ```
@@ -2224,6 +2224,13 @@ If the Mac's Azure sign-in has expired, the guard reports and does nothing. Run 
 Once an environment is adopted by the lifecycle system (the lifecycle plane exists for it), the scripts refuse that environment. Part 45a Step 0 and the governed workflows then apply exclusively.
 - Run `./stop-all.sh` **before** adoption, because adoption requires a Stopped environment.
 - The other environment can keep using the scripts until it is adopted too.
+
+## Correction note (2026-12-06, CDD-097 Erratum E97-6)
+
+- **Container Apps start/stop.** `az containerapp start` and `az containerapp stop` do not exist for container apps in the Azure CLI. The scripts, and the Part 45a manual commands, now use `az resource invoke-action --action start|stop … --resource-type Microsoft.App/containerApps --api-version 2025-07-01 -o none`. This command was proven on Dev on 2026-12-06. Update your checkout before using the scripts; versions before this correction cannot start or stop the applications.
+- **Guard evidence window.** The guard now queries the activity log from the recorded stop up to the present (`--end-time`). It reports instead of acting when the result is unreadable, may be truncated, or the stop is older than the 90-day retention. It also reports on the first sighting of a possible automatic restart, and acts only if a run at least 30 minutes later confirms it, because recent activity-log entries can take minutes to appear.
+- **Failure messages** now name a category (for example `CLI-COMMAND-REJECTED (not applied)`, `AUTHORIZATION-FAILURE (not applied)` or `TIMEOUT (outcome unknown)`), never the raw CLI error.
+- **Restart dates.** The 2026-12-09 date in Part 45 no longer applies. Each server's next automatic restart is 7 days after its latest stop: `./stop-all.sh --check` shows the recorded stop time.
 
 ---
 
